@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import textwrap
 import time
@@ -41,7 +42,7 @@ from app.models import (
     Subscription, User, VerificationToken, VerificationTokenType,
 )
 from app.security.jwt import create_access_token, create_client_access_token
-from app.services.stripe_gateway import StripeGateway, get_stripe_gateway
+from app.services.stripe_gateway import StripeGateway
 
 
 ROOT = "/api/v1/admin/account-removals"
@@ -50,14 +51,16 @@ ISSUER = "removal-test.onmicrosoft.com"
 GRAPH_SECRET = "synthetic-graph-secret-BRIEF312"
 GRAPH_TOKEN = "synthetic-graph-access-token-BRIEF312"
 PROOF_KEY = "synthetic-only-completion-key-312-" * 2
-STAGES = ("prepare", "uam_delete", "entra_delete", "core_erase")
+STAGES = ("prepare", "uam_delete", "entra_delete", "product_erase")
 SELECTORS = (
-    "user_id", "org_id", "email", "normalized_email", "stripe_customer_id",
+    "user_id", "org_id", "email", "normalized_email",
     "entra_tenant_id", "scope_snapshot", "entra_objects",
 )
+# CR-254 review: discovery asks Graph for the exact identity (OData quotes doubled), never a tenant scan.
+DISCOVERY_FILTER = re.compile(r"identities/any\(c:c/issuerAssignedId eq '((?:[^']|'')*)' and c/issuer eq '((?:[^']|'')*)'\)")
 RECEIPT_KEYS = {
     "operation_id", "product", "state", "created_at", "preview_expires_at",
-    "completed_at", "steps", "next",
+    "completed_at", "steps", "next", "operator_user_id",
 }
 SNAPSHOT_KEYS = {
     "user_updated_at", "user_is_active", "user_is_verified", "org_name",
@@ -159,11 +162,16 @@ class GraphStub:
         if request.url.path == "/v1.0/users":
             assert request.method == "GET", "directory scan is read-only"
             page = int(request.url.params.get("page", "0"))
+            match = DISCOVERY_FILTER.fullmatch(request.url.params.get("$filter", ""))
+            if page == 0:
+                assert match, "directory discovery must be filtered by Graph, never a tenant scan"
             if self.pages is not None:
                 assert page < len(self.pages), "pagination must terminate"
                 return httpx.Response(200, json=self.pages[page])
             assert request.url.params.get("$select") == "id,identities"
-            return httpx.Response(200, json={"value": list(self.objects.values())})
+            email, issuer = (value.replace("''", "'") for value in match.groups())
+            return httpx.Response(200, json={"value": [o for o in self.objects.values() if any(
+                i.get("issuerAssignedId") == email and i.get("issuer") == issuer for i in o.get("identities", []))]})
         prefix = "/v1.0/users/"
         assert request.url.path.startswith(prefix), "no deletedItems purge or product HTTP call"
         object_id = request.url.path[len(prefix):]
@@ -192,7 +200,7 @@ class RemovalEnv:
         self.model = _capability()
         self.graph.reset()
         self.replacement = None
-        self.stripe.update(subscriptions=[], checkouts=[], error=None, calls=[], mutations=[])
+        self.stripe.update(calls=[], mutations=[])
         self.redis.store.clear()
         async with self.sessions() as session:
             for table in reversed(Base.metadata.sorted_tables):
@@ -202,7 +210,7 @@ class RemovalEnv:
             await session.commit()
         self.product = product
         self.operator = await self.account("operator", product=None)
-        self.target = await self.account("target", product=product, customer="cus_312_target")
+        self.target = await self.account("target", product=product)
         self.other = await self.account("other", product=product)
         self.settings = self.settings.model_copy(update={
             "PLATFORM_OPERATOR_USER_IDS": [self.operator["user_id"]],
@@ -246,8 +254,7 @@ class RemovalEnv:
         async with self.sessions() as session:
             plan = (await session.execute(sa.select(Plan).where(Plan.product == self.product, Plan.code == "lite"))).scalar_one()
             session.add(Subscription(id=_id("target-sub"), org_id=t["org_id"], product=self.product,
-                                     plan_id=plan.id, status="cancelled", source="stripe",
-                                     stripe_customer_id="cus_312_target", stripe_subscription_id="sub_312_terminal"))
+                                     plan_id=plan.id, status="cancelled", source="manual"))
             session.add(StripeEvent(event_id="evt_312_keep", type="customer.subscription.deleted"))
             for label, who in (("target", t), ("other", b)):
                 session.add_all([
@@ -293,6 +300,8 @@ class RemovalEnv:
                 if not operations and table is self.model.__table__:
                     continue
                 rows = (await session.execute(sa.select(table))).mappings().all()
+                if not operations and table.name == "audit_events":
+                    rows = [r for r in rows if not str(r["action"]).startswith("account_removal_")]
                 result[table.name] = sorted(json.dumps(dict(row), default=str, sort_keys=True) for row in rows)
             return result
 
@@ -319,6 +328,7 @@ class RemovalEnv:
         assert await self.snapshot(operations=False) == before, "preview must not change account or tokens"
         op = await self.operation(data["operation_id"])
         assert op is not None, "restart durability: preview must survive a new session"
+        assert str(op["operator_user_id"]) == self.operator["user_id"], "operator accountability: the operation names its operator"
         assert op["preview_expires_at"] - op["created_at"] == timedelta(minutes=15)
         assert set(op["scope_snapshot"]) == SNAPSHOT_KEYS
         assert [o["object_id"] for o in op["entra_objects"]] == sorted(self.object_ids)
@@ -342,18 +352,18 @@ class RemovalEnv:
     async def complete(self, operation_id, body=None, proof=True, headers=None):
         body = body or {"product": self.product, "outcome": "erased_verified", "finished_at": _stamp()}
         actual = {**self.headers, **(self.proof(operation_id, body) if proof else {}), **(headers or {})}
-        return await self.client.post(f"{ROOT}/{operation_id}/core-completion", headers=actual, json=body)
+        return await self.client.post(f"{ROOT}/{operation_id}/product-completion", headers=actual, json=body)
 
-    async def awaiting_core(self, operation_id):
+    async def awaiting_product(self, operation_id):
         data = _expect(await self.execute(operation_id), 200)
-        assert data["state"] == "running" and data["next"] == "core_erase", "only core may certify its erasure"
+        assert data["state"] == "running" and data["next"] == "product_erase", "only the product may certify its erasure"
         assert set(data) == RECEIPT_KEYS | {"target", "prepared_at"}
         assert data["target"] == {k: self.target[k] for k in ("user_id", "org_id")}, "same-email replacement: frozen UAM selectors must not change"
         assert data["prepared_at"] == data["steps"]["prepare"]["finished_at"]
         for stage, outcome in zip(STAGES[:3], ("deactivated_tokens_revoked", "deleted_verified", "confirmed_absent")):
             assert data["steps"][stage]["state"] == "done"
             assert data["steps"][stage]["outcome"] == outcome
-        assert data["steps"]["core_erase"]["state"] == "pending"
+        assert data["steps"]["product_erase"]["state"] == "pending"
         return data
 
 
@@ -369,27 +379,14 @@ def removal_env(fresh_client, session_factory, fake_redis, rsa_keypair, monkeypa
     env = RemovalEnv(fresh_client, session_factory, fake_redis, settings, graph, stripe)
     app.dependency_overrides[get_settings] = lambda: env.settings
 
-    def subscriptions(self, customer_id):
-        stripe["calls"].append(("subscriptions", customer_id))
-        if stripe["error"]:
-            raise stripe["error"]
-        return copy.deepcopy(stripe["subscriptions"])
-
-    def checkouts(self, customer_id):
-        stripe["calls"].append(("checkouts", customer_id))
-        if stripe["error"]:
-            raise stripe["error"]
-        return copy.deepcopy(stripe["checkouts"])
-
     def forbidden(self, *args, **kwargs):
+        # CR-254 review: slice 1 refuses any Stripe customer, so removal never calls Stripe at all.
+        stripe["calls"].append("forbidden")
         stripe["mutations"].append("forbidden")
-        raise AssertionError("Stripe mutations are outside account removal")
+        raise AssertionError("Stripe calls are outside account removal")
 
-    monkeypatch.setattr(StripeGateway, "list_subscriptions", subscriptions)
-    monkeypatch.setattr(StripeGateway, "list_open_checkout_sessions", checkouts)
-    for name in ("create_customer", "create_checkout_session", "create_portal_session", "retrieve_subscription", "construct_event"):
+    for name in [n for n, v in vars(StripeGateway).items() if callable(v) and not n.startswith("_")]:
         monkeypatch.setattr(StripeGateway, name, forbidden)
-    app.dependency_overrides[get_stripe_gateway] = lambda: StripeGateway(env.settings)
     original_async, original_sync = httpx.AsyncClient.__init__, httpx.Client.__init__
     env.http_options = []
 
@@ -405,7 +402,6 @@ def removal_env(fresh_client, session_factory, fake_redis, rsa_keypair, monkeypa
     monkeypatch.setattr(httpx.Client, "__init__", wire(original_sync))
     yield env
     app.dependency_overrides.pop(get_settings, None)
-    app.dependency_overrides.pop(get_stripe_gateway, None)
 
 
 async def _inventory_absent(e):
@@ -539,34 +535,24 @@ async def _change_scope(e, scenario):
         await session.commit()
 
 
-@_variants("U13", "U15")
+@_variants("U13")
 async def test_refusals(removal_env, monkeypatch, mutation):
     _capability()
     e = removal_env
 
     async def witness():
         cases = [(r, r, 409) for r in ("shared_org", "other_memberships", "other_product", "product_ambiguous",
-                    "paid_plan", "billing_ambiguous", "identity_ambiguous", "unverified_email")]
-        cases += [("application", "other_product", 409), ("orphan_subscription", "billing_ambiguous", 409),
+                    "paid_plan", "identity_ambiguous", "unverified_email")]
+        # CR-254 review: any Stripe customer or Stripe-linked row is refused before any change or provider call.
+        cases += [(s, "stripe_customer_exists", 409) for s in ("customer", "billing_ambiguous", "orphan_subscription")]
+        cases += [("application", "other_product", 409),
                   ("subscription_product", "other_product", 409), ("operator_target", "operator_target", 409),
                   ("not_found", "user_not_found", 404), ("unknown_product", "product_not_found", 404)]
-        cases += [("stripe:" + s, "live_stripe_subscription", 409) for s in (
-            "active", "trialing", "past_due", "unpaid", "incomplete", "paused", "unknown")]
-        cases += [("malformed_stripe", "stripe_unavailable", 503), ("stripe_error", "stripe_unavailable", 503),
-                  ("open_checkout", "open_checkout", 409), ("graph_unconfigured", "graph_unconfigured", 503)]
+        cases += [("graph_unconfigured", "graph_unconfigured", 503)]
         for scenario, reason, status in cases:
             await e.reset()
             kwargs = {}
-            if scenario.startswith("stripe:"):
-                # No local paid row: the guard must read the WHOLE customer.
-                e.stripe["subscriptions"] = [{"id": "sub_unmapped", "status": scenario.split(":")[1]}]
-            elif scenario == "malformed_stripe":
-                e.stripe["subscriptions"] = [{"id": "sub_bad"}]
-            elif scenario == "stripe_error":
-                e.stripe["error"] = RuntimeError("private Stripe error " + GRAPH_SECRET)
-            elif scenario == "open_checkout":
-                e.stripe["checkouts"] = [{"url": "https://checkout.stripe.test/private", "metadata": {}}]
-            elif scenario == "operator_target":
+            if scenario == "operator_target":
                 e.settings = e.settings.model_copy(update={"PLATFORM_OPERATOR_USER_IDS": [e.operator["user_id"], e.target["user_id"]]})
             elif scenario == "not_found":
                 kwargs["email"] = "absent@removal.example"
@@ -582,12 +568,10 @@ async def test_refusals(removal_env, monkeypatch, mutation):
             _expect(response, status)
             assert await e.snapshot() == before, f"refusal behavior: {scenario} must be side-effect free"
             assert not e.graph.mutations and not e.stripe["mutations"]
-        # Both terminal Stripe statuses are permitted, with no mutation.
-        for terminal in ("canceled", "incomplete_expired"):
-            await e.reset()
-            e.stripe["subscriptions"] = [{"id": "sub_terminal", "status": terminal}]
-            await e.start()
-            assert {c[0] for c in e.stripe["calls"]} == {"subscriptions", "checkouts"}
+        # A full free-account preview reads no Stripe state at all.
+        await e.reset(inventory=True)
+        await e.start()
+        assert not e.stripe["calls"], "refusal behavior: removal must never call Stripe"
         # normalize_email strips/case-folds; it does not remove +aliases.
         await e.reset()
         response = await e.preview(email="  TARGET@REMOVAL.EXAMPLE  ")
@@ -609,24 +593,20 @@ async def test_recheck_changes(removal_env, monkeypatch, mutation):
     async def witness():
         for change in ("shared_org", "other_memberships", "other_product", "product_ambiguous", "paid_plan",
                        "identity_ambiguous", "billing_ambiguous", "email", "org_name", "org_active", "user_active",
-                       "customer", "link", "role", "graph_set", "graph_tenant", "stripe", "checkout"):
+                       "customer", "link", "role", "graph_set", "graph_tenant"):
             await e.reset()
             operation_id = await e.start()
             if change == "graph_set":
                 e.graph.objects[_id("late-object")] = e.graph.identity(_id("late-object"), e.target["email"])
             elif change == "graph_tenant":
                 e.settings = e.settings.model_copy(update={"REMOVAL_GRAPH_TENANT_ID": _id("wrong-tenant")})
-            elif change == "stripe":
-                e.stripe["subscriptions"] = [{"status": "paused"}]
-            elif change == "checkout":
-                e.stripe["checkouts"] = [{"url": "https://checkout.stripe.test/open", "metadata": {}}]
             else:
                 await _change_scope(e, change)
             before = await e.snapshot()
             response = await e.execute(operation_id)
             assert response.status_code in (409, 503), f"execute recheck: {change} must refuse before prepare"
-            assert response.json()["reason"] in {"target_changed", "live_stripe_subscription", "open_checkout", "paid_plan",
-                    "shared_org", "other_memberships", "other_product", "product_ambiguous", "identity_ambiguous", "billing_ambiguous"}
+            assert response.json()["reason"] in {"target_changed", "stripe_customer_exists", "paid_plan",
+                    "shared_org", "other_memberships", "other_product", "product_ambiguous", "identity_ambiguous"}
             assert await e.snapshot() == before, f"execute recheck: {change} must leave all rows unchanged"
             assert not e.graph.mutations and not e.stripe["mutations"]
         await e.reset()
@@ -635,7 +615,7 @@ async def test_recheck_changes(removal_env, monkeypatch, mutation):
             (f"{ROOT}/{operation_id}/execute", "POST", None, {"user_id": e.other["user_id"], "org_id": e.other["org_id"]}),
             (f"{ROOT}/{operation_id}/execute", "POST", {"email": e.other["email"]}, {}),
             (f"{ROOT}/{operation_id}", "GET", {"org_id": e.other["org_id"]}, None),
-            (f"{ROOT}/{operation_id}/core-completion", "POST", None, {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp(), "user_id": e.other["user_id"]}),
+            (f"{ROOT}/{operation_id}/product-completion", "POST", None, {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp(), "user_id": e.other["user_id"]}),
         ):
             before = await e.snapshot()
             response = await e.client.request(method, path, headers=e.headers, params=params, json=body)
@@ -650,87 +630,14 @@ async def test_recheck_changes(removal_env, monkeypatch, mutation):
         _refusal(await e.status(operation_id), "preview_expired")
         _refusal(await e.execute(operation_id), "preview_expired")
         assert await e.snapshot() == before
-        e.stripe["checkouts"] = [{"url": "https://checkout.stripe.test/open", "metadata": {}}]
-        _refusal(await e.preview(), "open_checkout")
+        e.settings = e.settings.model_copy(update={"REMOVAL_GRAPH_CLIENT_SECRET": None})
+        _refusal(await e.preview(), "graph_unconfigured", 503)
         assert await e.operation(operation_id) is not None
-        e.stripe["checkouts"] = []
+        e.settings = e.settings.model_copy(update={"REMOVAL_GRAPH_CLIENT_SECRET": GRAPH_SECRET})
         replacement = await e.start()
         assert replacement != operation_id and await e.operation(operation_id) is None
 
     await _run(e, monkeypatch, mutation, witness, "execute recheck:")
-
-
-@_variants("U19")
-async def test_billing_read_order(removal_env, monkeypatch, mutation):
-    _capability()
-    e = removal_env
-    original_checkouts = StripeGateway.list_open_checkout_sessions
-    original_commit = AsyncSession.commit
-
-    async def witness():
-        for stage in ("preview", "prepare", "pre_delete"):
-            await e.reset(inventory=True)
-            operation_id = None if stage == "preview" else await e.start()
-            before = await e.snapshot(operations=stage != "pre_delete")
-            race = {"armed": False, "completed": 0}
-
-            def arm():
-                e.stripe["subscriptions"] = []
-                e.stripe["checkouts"] = [{"url": "https://checkout.stripe.test/race", "metadata": {}}]
-                e.stripe["calls"].clear()
-                race["armed"] = True
-
-            def checkouts(gateway, customer_id):
-                if race["armed"]:
-                    # The open checkout completes as its list is read, before
-                    # the response is built. Subscriptions-first would observe
-                    # [] and then [] and wrongly permit account removal.
-                    e.stripe["checkouts"] = []
-                    e.stripe["subscriptions"] = [{"id": "sub_312_race", "status": "active"}]
-                    race["armed"] = False
-                    race["completed"] += 1
-                return original_checkouts(gateway, customer_id)
-
-            async def arm_after_prepare(session):
-                nonlocal before
-                op = await session.get(e.model, operation_id)
-                prepared = op is not None and op.prepare_state == "done" and op.uam_delete_state == "pending"
-                await original_commit(session)
-                if prepared and not race["armed"] and not race["completed"]:
-                    persisted = await e.operation(operation_id)
-                    assert persisted["prepare_state"] == "done", "pre-delete race must follow durable prepare"
-                    # Preparation legitimately deactivates/revokes. Compare
-                    # the refusal with that committed state in fresh sessions.
-                    before = await e.snapshot(operations=False)
-                    arm()
-
-            with monkeypatch.context() as fault:
-                fault.setattr(StripeGateway, "list_open_checkout_sessions", checkouts)
-                if stage == "pre_delete":
-                    fault.setattr(AsyncSession, "commit", arm_after_prepare)
-                else:
-                    arm()
-                response = await e.preview() if stage == "preview" else await e.execute(operation_id)
-
-            assert response.status_code == 409 and response.json().get("reason") in {
-                "live_stripe_subscription", "open_checkout",
-            }, f"billing read order: {stage} must refuse the completing checkout"
-            _refusal(response, response.json()["reason"])
-            assert race["completed"] == 1, f"billing read order: {stage} must exercise checkout completion"
-            assert e.stripe["calls"] == [
-                ("checkouts", "cus_312_target"), ("subscriptions", "cus_312_target"),
-            ], f"billing read order: {stage} must read checkouts before subscriptions"
-            assert await e.snapshot(operations=stage != "pre_delete") == before, f"billing read order: {stage} must leave account unchanged"
-            assert not e.graph.mutations and not e.stripe["mutations"], f"billing read order: {stage} must not mutate providers"
-            if stage == "pre_delete":
-                op = await e.operation(operation_id)
-                assert op["prepare_state"] == "done" and op["uam_delete_state"] != "done", "billing read order: pre-delete refusal must preserve prepare and stop deletion"
-
-        # Clean Stripe reads still allow all three guards to succeed.
-        await e.reset(inventory=True)
-        await e.awaiting_core(await e.start())
-
-    await _run(e, monkeypatch, mutation, witness, "billing read order:")
 
 
 @_variants("U4", "U5")
@@ -781,11 +688,11 @@ async def test_operator_authority(removal_env, monkeypatch, mutation):
                     ("POST", ROOT + "/preview", None, {"email": e.target["email"], "product": e.product}),
                     ("POST", f"{ROOT}/{operation_id}/execute", None, {}),
                     ("GET", f"{ROOT}/{operation_id}", None, None),
-                    ("POST", f"{ROOT}/{operation_id}/core-completion", None, proof_body),
+                    ("POST", f"{ROOT}/{operation_id}/product-completion", None, proof_body),
                 )
                 for method, path, params, body in routes:
-                    if path.endswith("/core-completion"):
-                        # Core's finish must follow this matrix's execute/prepare.
+                    if path.endswith("/product-completion"):
+                        # The product's finish must follow this matrix's execute/prepare.
                         proof_body = body = {**body, "finished_at": _stamp()}
                     e.graph.calls.clear()
                     e.stripe["calls"].clear()
@@ -801,7 +708,7 @@ async def test_operator_authority(removal_env, monkeypatch, mutation):
                     else:
                         expected = 409 if path.endswith("/preview") else 200
                         assert response.status_code == expected, f"operator authority: allowed operator must succeed on {path}"
-                        if path.endswith("/core-completion"):
+                        if path.endswith("/product-completion"):
                             _receipt(response.json())
                 if authority != "allowed":
                     assert await e.snapshot() == before, "operator authority: denial must have no row changes"
@@ -847,8 +754,8 @@ async def test_hard_delete_inventory(removal_env, monkeypatch, mutation):
         await _inventory_absent(e)
         _expect(response, 200)
         op = await e.operation(operation_id)
-        assert op["uam_delete_state"] == "done" and all(op[k] is not None for k in SELECTORS if k != "stripe_customer_id")
-        assert op["core_erase_state"] == "pending" and op["state"] == "running"
+        assert op["uam_delete_state"] == "done" and all(op[k] is not None for k in SELECTORS)
+        assert op["product_erase_state"] == "pending" and op["state"] == "running"
         assert {url.rsplit("/", 1)[-1] for method, url in e.graph.mutations} == set(e.object_ids)
         assert not e.stripe["mutations"]
 
@@ -924,12 +831,12 @@ async def test_stage_failures_and_restart(removal_env, monkeypatch, mutation):
         operation_id = await e.start()
         assert await e.operation(operation_id) is not None, "restart durability: preview must be durable"
         _refusal(await e.preview(), "operation_exists", operation_id=operation_id)
-        for stage in ("preview", "prepare", "uam_delete", "core_erase"):
+        for stage in ("preview", "prepare", "uam_delete", "product_erase"):
             for loss in ("before_commit", "after_commit"):
                 await e.reset(inventory=True)
                 operation_id = None if stage == "preview" else await e.start()
-                if stage == "core_erase":
-                    await e.awaiting_core(operation_id)
+                if stage == "product_erase":
+                    await e.awaiting_product(operation_id)
                 original = AsyncSession.commit
                 hits = []
 
@@ -953,7 +860,7 @@ async def test_stage_failures_and_restart(removal_env, monkeypatch, mutation):
                     fault.setattr(AsyncSession, "commit", lose_ack)
                     if stage == "preview":
                         response = await e.preview()
-                    elif stage == "core_erase":
+                    elif stage == "product_erase":
                         response = await e.complete(operation_id)
                     else:
                         response = await e.execute(operation_id)
@@ -975,8 +882,8 @@ async def test_stage_failures_and_restart(removal_env, monkeypatch, mutation):
                 if loss == "before_commit":
                     assert op[stage + "_state"] != "done", "restart durability: checkpoint cannot precede effect"
                     assert op[stage + "_finished_at"] is None
-                    if stage == "core_erase":
-                        assert op["state"] != "complete" and op["scope_snapshot"] is not None, "restart durability: incomplete core must retain selectors"
+                    if stage == "product_erase":
+                        assert op["state"] != "complete" and op["scope_snapshot"] is not None, "restart durability: incomplete product erase must retain selectors"
                 else:
                     assert op[stage + "_state"] == "done", "restart durability: committed effect/checkpoint must survive lost acknowledgement"
                 if stage == "prepare":
@@ -992,7 +899,7 @@ async def test_stage_failures_and_restart(removal_env, monkeypatch, mutation):
                         org_present = await session.get(Organization, e.target["org_id"]) is not None
                         assert present == org_present == (loss == "before_commit"), "restart durability: delete/checkpoint must be atomic"
                     assert not e.graph.mutations, "restart durability: UAM failure must stop successors"
-                if stage == "core_erase" and loss == "after_commit":
+                if stage == "product_erase" and loss == "after_commit":
                     _receipt(_expect(await e.status(op_id), 200))
                 else:
                     assert response.status_code == 503, "restart durability: failure cannot be reported as complete"
@@ -1002,8 +909,8 @@ async def test_stage_failures_and_restart(removal_env, monkeypatch, mutation):
                             await session.execute(sa.update(e.model).where(e.model.id == op_id).values(
                                 preview_expires_at=datetime.now(timezone.utc) - timedelta(days=1)))
                             await session.commit()
-                    if stage != "core_erase":
-                        await e.awaiting_core(op_id)
+                    if stage != "product_erase":
+                        await e.awaiting_product(op_id)
                     _receipt(_expect(await e.complete(op_id), 200))
         # A missing parent before the UAM checkpoint is not ownership evidence.
         await e.reset()
@@ -1044,20 +951,20 @@ async def test_partial_entra_retry(removal_env, monkeypatch, mutation):
             assert response.status_code == 503, "partial Entra retry: failure must stop completion"
             op = await e.operation(operation_id)
             assert op["prepare_state"] == op["uam_delete_state"] == "done"
-            assert op["entra_delete_state"] != "done" and op["core_erase_state"] == "pending", "partial Entra retry: successors must remain unfinished"
+            assert op["entra_delete_state"] != "done" and op["product_erase_state"] == "pending", "partial Entra retry: successors must remain unfinished"
             assert op["state"] != "complete" and op["scope_snapshot"] is not None
             objects = {o["object_id"]: o for o in op["entra_objects"]}
             assert objects[first]["state"] == "done" and objects[second]["state"] != "done", "partial Entra retry: persist only confirmed per-object absence"
             assert objects[second]["finished_at"] is None
             first_finish = objects[first]["finished_at"]
             await _inventory_absent(e)
-            # A valid core proof still cannot skip the failed predecessor.
+            # A valid product proof still cannot skip the failed predecessor.
             _refusal(await e.complete(operation_id), "predecessor_incomplete")
             e.graph.overrides.clear()
             e.graph.after_delete = None
             e.graph.calls.clear()
             e.settings = e.settings.model_copy(update={"REMOVAL_GRAPH_CLIENT_SECRET": GRAPH_SECRET})
-            await e.awaiting_core(operation_id)
+            await e.awaiting_product(operation_id)
             assert all(first not in url for _, url in e.graph.calls), "partial Entra retry: completed objects must never be repeated"
             assert all("?" not in url or "/v1.0/users?" not in url for _, url in e.graph.calls), "partial Entra retry: never rediscover by email after prepare"
             op = await e.operation(operation_id)
@@ -1075,7 +982,7 @@ async def test_partial_entra_retry(removal_env, monkeypatch, mutation):
         response = await e.execute(operation_id)
         assert response.status_code == 503 and response.json()["reason"] == "graph_unconfigured", "partial Entra retry: configuration gap is never an empty set"
         op = await e.operation(operation_id)
-        assert op["entra_delete_state"] != "done" and op["core_erase_state"] == "pending"
+        assert op["entra_delete_state"] != "done" and op["product_erase_state"] == "pending"
 
     await _run(e, monkeypatch, mutation, witness, "partial Entra retry:")
 
@@ -1096,7 +1003,7 @@ async def test_concurrent_execute(removal_env, monkeypatch, mutation):
     responses = await asyncio.wait_for(asyncio.gather(e.execute(operation_id), e.execute(operation_id)), timeout=10)
     for response in responses:
         assert response.status_code == 200, response.text
-        assert response.json()["next"] == "core_erase"
+        assert response.json()["next"] == "product_erase"
     await _inventory_absent(e)
     assert len(e.graph.mutations) == len(e.object_ids), "concurrent requests must observe durable per-object checkpoints"
     responses = await asyncio.wait_for(asyncio.gather(e.complete(operation_id), e.complete(operation_id)), timeout=10)
@@ -1130,7 +1037,7 @@ async def test_same_email_replacement(removal_env, monkeypatch, mutation):
             await session.commit()
         e.graph.overrides.clear()
         e.graph.calls.clear()
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         async with e.sessions() as session:
             assert await session.get(User, replacement["user_id"]) is not None, "same-email replacement: fresh UAM user must survive"
             assert await session.get(Organization, replacement["org_id"]) is not None, "same-email replacement: fresh org must survive"
@@ -1147,6 +1054,38 @@ async def test_same_email_replacement(removal_env, monkeypatch, mutation):
 
 def _leaks(text, secrets):
     return [secret for secret in secrets if secret and secret in text]
+
+
+async def test_operator_accountability(removal_env):
+    # CR-254 review: an irreversible removal records who did it, with no personal data about the removed customer.
+    e = await removal_env.reset(inventory=True)
+    operation_id = await e.start()
+    await e.awaiting_product(operation_id)
+    receipt = _expect(await e.complete(operation_id), 200)
+    _receipt(receipt)
+    assert receipt["operator_user_id"] == e.operator["user_id"], "operator accountability: the receipt names the operator"
+    assert str((await e.operation(operation_id))["operator_user_id"]) == e.operator["user_id"]
+    async with e.sessions() as session:
+        events = (await session.execute(sa.select(AuditEvent).where(AuditEvent.action.like("account_removal_%")))).scalars().all()
+        assert sorted(ev.action for ev in events) == [
+            "account_removal_completed", "account_removal_executed", "account_removal_previewed",
+        ], "operator accountability: preview, execute and completion are audited"
+        for ev in events:
+            assert str(ev.user_id) == e.operator["user_id"] and ev.org_id is None
+            assert ev.event_metadata == {"operation_id": operation_id, "product": e.product}
+        secrets = [e.target["email"], e.target["user_id"], e.target["org_id"], *e.object_ids]
+        dumped = json.dumps([{c.key: getattr(ev, c.key) for c in sa.inspect(AuditEvent).mapper.column_attrs} for ev in events], default=str)
+        assert not _leaks(dumped, secrets), "operator accountability: audit events hold no customer data"
+
+
+async def test_discovery_filter_escapes_quotes(removal_env):
+    e = await removal_env.reset()
+    from app.services.graph_gateway import GraphGateway
+    oid = _id("quote-entra")
+    e.graph.objects = {oid: e.graph.identity(oid, "o'brien@removal.example")}
+    assert await GraphGateway(e.settings).discover("o'brien@removal.example", []) == [oid]
+    first = next(url for method, url in e.graph.calls if "/v1.0/users?" in url)
+    assert "o''brien@removal.example" in httpx.URL(first).params["$filter"]
 
 
 @_variants("U17")
@@ -1176,7 +1115,7 @@ async def test_receipt_privacy(removal_env, monkeypatch, caplog, mutation):
         op = await e.operation(operation_id)
         assert op["state"] != "complete" and op["scope_snapshot"] is not None
         e.graph.overrides.clear()
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         response = await e.complete(operation_id)
         assert response.status_code == 200, "receipt privacy: completion and scrubbing must commit together"
         data = _expect(response, 200)
@@ -1197,7 +1136,7 @@ async def test_receipt_privacy(removal_env, monkeypatch, caplog, mutation):
 
 
 @_variants("U7", "U18")
-async def test_core_completion_proof(removal_env, monkeypatch, mutation):
+async def test_product_completion_proof(removal_env, monkeypatch, mutation):
     _capability()
     e = removal_env
 
@@ -1207,7 +1146,7 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
         before = await e.snapshot()
         _refusal(await e.complete(operation_id), "predecessor_incomplete")
         assert await e.snapshot() == before
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
         proof_now = int(time.time())
         cases = [
@@ -1225,8 +1164,8 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
             for headers, payload in cases:
                 before = await e.snapshot()
                 response = await e.complete(operation_id, body=payload, proof=False, headers=headers)
-                assert response.status_code == 403, "core completion proof: operator bearer alone or invalid proof cannot certify erasure"
-                assert await e.snapshot() == before, "core completion proof: rejected proof cannot change row or scrub selectors"
+                assert response.status_code == 403, "product completion proof: operator bearer alone or invalid proof cannot certify erasure"
+                assert await e.snapshot() == before, "product completion proof: rejected proof cannot change row or scrub selectors"
         for field, value in (("product", "cloudgenie"), ("outcome", "not_verified"),
                              ("finished_at", _stamp(datetime.now(timezone.utc) + timedelta(days=1))),
                              ("finished_at", "2000-01-01T00:00:00Z"),
@@ -1234,12 +1173,12 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
             payload = {**body, field: value}
             before = await e.snapshot()
             response = await e.complete(operation_id, body=payload)
-            assert response.status_code in (403, 409, 422), f"core completion proof: reject invalid {field}"
+            assert response.status_code in (403, 409, 422), f"product completion proof: reject invalid {field}"
             assert await e.snapshot() == before
         # A valid product proof never replaces live operator authority.
         before = await e.snapshot()
         response = await e.complete(operation_id, body=body, headers=e.token(e.other))
-        assert response.status_code == 403, "core completion proof: both authenticators are required"
+        assert response.status_code == 403, "product completion proof: both authenticators are required"
         assert await e.snapshot() == before
         e.settings = e.settings.model_copy(update={"PLATFORM_OPERATOR_USER_IDS": []})
         assert (await e.complete(operation_id, body=body)).status_code == 403
@@ -1248,12 +1187,12 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
         _receipt(receipt)
         # Complete replays authenticate the product proof too.
         response = await e.complete(operation_id, body=body, proof=False)
-        assert response.status_code == 403, "core completion proof: replay still requires proof"
+        assert response.status_code == 403, "product completion proof: replay still requires proof"
         _refusal(await e.complete(operation_id, body=body), "operation_complete")
         status = _expect(await e.status(operation_id), 200)
         assert status == receipt and "proof" not in json.dumps(status).lower()
 
-    await _run(e, monkeypatch, mutation, witness, "core completion proof:")
+    await _run(e, monkeypatch, mutation, witness, "product completion proof:")
 
 
 @_variants("U20")
@@ -1263,10 +1202,10 @@ async def test_completion_replay_refused(removal_env, monkeypatch, mutation):
     async def witness():
         e = await removal_env.reset()
         operation_id = await e.start()
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
         headers = {**e.headers, **e.proof(operation_id, body)}
-        path = f"{ROOT}/{operation_id}/core-completion"
+        path = f"{ROOT}/{operation_id}/product-completion"
         # Freeze the serialized request and proof headers for an identical replay.
         request = {"headers": headers, "content": json.dumps(body)}
         request["headers"] = {**headers, "Content-Type": "application/json"}
@@ -1310,7 +1249,7 @@ async def test_closed_error_envelopes(removal_env, monkeypatch, mutation):
                                          json={"email": email, "product": e.product, "name": name})
             responses.append(("malformed preview", response, 422, "invalid_request", (name, email)))
             response = await client.post(
-                f"{ROOT}/{operation_id}/core-completion",
+                f"{ROOT}/{operation_id}/product-completion",
                 headers={**e.headers, **e.proof(operation_id, body)},
                 json={**body, "extra": extra},
             )
@@ -1321,7 +1260,7 @@ async def test_closed_error_envelopes(removal_env, monkeypatch, mutation):
                 ("POST", ROOT + "/preview", None, {"email": e.target["email"], "product": e.product}),
                 ("POST", f"{ROOT}/{operation_id}/execute", None, {}),
                 ("GET", f"{ROOT}/{operation_id}", None, None),
-                ("POST", f"{ROOT}/{operation_id}/core-completion", None, body),
+                ("POST", f"{ROOT}/{operation_id}/product-completion", None, body),
             )
             for authority, headers, status, reason in (
                 ("missing bearer", {}, 401, "auth_invalid"),
@@ -1329,7 +1268,7 @@ async def test_closed_error_envelopes(removal_env, monkeypatch, mutation):
             ):
                 for method, path, params, payload in routes:
                     actual_headers = dict(headers)
-                    if path.endswith("/core-completion"):
+                    if path.endswith("/product-completion"):
                         actual_headers.update(e.proof(operation_id, body))
                     response = await client.request(method, path, headers=actual_headers, params=params, json=payload)
                     responses.append((f"{authority}: {method} {path}", response, status, reason, ()))
@@ -1376,14 +1315,15 @@ async def test_migration_shape(removal_env, monkeypatch, mutation):
     from alembic.script import ScriptDirectory
     assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == [migration.revision]
     table = model.__table__
-    expected = {"id", "product", "state", "created_at", "updated_at", "preview_expires_at", "completed_at", *SELECTORS}
+    expected = {"id", "product", "state", "created_at", "updated_at", "preview_expires_at", "completed_at",
+                "operator_user_id", *SELECTORS}
     for stage in STAGES:
         expected.update(stage + suffix for suffix in ("_state", "_outcome", "_started_at", "_finished_at"))
     assert set(table.c.keys()) == expected
     assert not table.foreign_keys, "receipt cannot cascade away with the removed user/org"
     for field in SELECTORS + ("completed_at",):
         assert table.c[field].nullable
-    for field in ("id", "product", "state", "created_at", "updated_at", "preview_expires_at"):
+    for field in ("id", "product", "state", "created_at", "updated_at", "preview_expires_at", "operator_user_id"):
         assert not table.c[field].nullable
     partial = [i for i in table.indexes if i.unique and [c.name for c in i.columns] == ["user_id"]]
     assert len(partial) == 1
@@ -1393,6 +1333,8 @@ async def test_migration_shape(removal_env, monkeypatch, mutation):
     checks = " ".join(str(c.sqltext).lower() for c in table.constraints if isinstance(c, sa.CheckConstraint))
     for value in ("preview", "running", "complete", "pending", "failed", "done", "completed_at", *SELECTORS):
         assert value in checks, f"DB constraints must cover {value}"
+    # CR-254 review: UAM's schema names no product and lists only outcomes UAM writes.
+    assert "core" not in checks and "stripe" not in checks, "DB constraints must be product-neutral"
     output = io.StringIO()
     context = MigrationContext.configure(dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output})
     with Operations.context(context):
@@ -1422,7 +1364,7 @@ async def test_migration_shape(removal_env, monkeypatch, mutation):
     invalid.extend({"state": state} for state in ("unknown", "complete"))
     for stage in STAGES:
         invalid += [{stage + "_state": "unknown"}, {stage + "_outcome": "raw provider text"}]
-    invalid += [{field: None} for field in SELECTORS if field != "stripe_customer_id"]
+    invalid += [{field: None} for field in SELECTORS + ("operator_user_id",)]
     for values in invalid:
         async with e.sessions() as session:
             with pytest.raises(sa.exc.IntegrityError):
@@ -1704,8 +1646,8 @@ def _mutation(e, patch, name):
         sa.event.listen(Session, "loaded_as_persistent", retarget)
         listeners.append((Session, "loaded_as_persistent", retarget))
         stats["applied"] = 1
-    elif name in ("U13", "U14", "U15"):
-        _guard(patch, removal, {"U13": "live_stripe_subscription", "U14": "target_changed", "U15": "open_checkout"}[name],
+    elif name in ("U13", "U14"):
+        _guard(patch, removal, {"U13": "stripe_customer_exists", "U14": "target_changed"}[name],
                stats, test_contains="scope" if name == "U14" else None)
     elif name == "U16":
         original = AsyncSession.commit
@@ -1745,29 +1687,6 @@ def _mutation(e, patch, name):
             return n
 
         _code_mutant(patch, removal, predicate, no_proof, stats, innermost=True)
-    elif name == "U19":
-        def reads(statement, method):
-            return isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)) and any(
-                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == method
-                for n in ast.walk(statement))
-
-        def read_pair(node):
-            for field, statements in ast.iter_fields(node):
-                if isinstance(statements, list):
-                    for index, (first, second) in enumerate(zip(statements, statements[1:])):
-                        if (reads(first, "list_open_checkout_sessions") and
-                                reads(second, "list_subscriptions")):
-                            yield field, index
-
-        def reverse_reads(node):
-            pairs = list(read_pair(node))
-            assert len(pairs) == 1, "mutation setup: one adjacent billing read pair required"
-            field, index = pairs[0]
-            statements = getattr(node, field)
-            statements[index], statements[index + 1] = statements[index + 1], statements[index]
-            return node
-
-        _code_mutant(patch, removal, lambda fn, n: bool(list(read_pair(n))), reverse_reads, stats)
     elif name == "U20":
         def predicate(fn, node):
             return (fn.__name__ == "complete" and isinstance(node, ast.If) and
