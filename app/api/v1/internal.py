@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthError, NotFoundError
 from app.db.session import get_session
-from app.models import ExternalIdentity, User
+from app.models import ExternalIdentity, Organization, User
 from app.models.enums import ExternalProvider
 from app.services.audit_service import AuditService
 from app.services.entitlement_service import EntitlementService
@@ -36,7 +36,8 @@ async def entitlement_by_subject(
     everyone; a wrong or missing secret -> 401 with no detail (constant-time compare). An oid with no
     entra_external link (or a deactivated user) -> 404; this path never creates a user. Tier/status/expiry come from
     EntitlementService.resolve on the person's primary org; account_id is the person's UAM user id, so each
-    person is their own audit actor in DevGenie. Read-only.
+    person is their own audit actor in DevGenie. email and org_name (CR-256) are the stored User.email and the
+    primary org's Organization.name, as generic account facts for any app. Read-only.
     """
     expected = settings.DEVGENIE_SERVICE_SECRET
     if not expected:
@@ -64,6 +65,7 @@ async def entitlement_by_subject(
     entitlement = await EntitlementService(session, settings, AuditService(session, settings)).resolve(
         str(membership.org_id), product
     )
+    org = await session.get(Organization, membership.org_id)
     return {
         "tier": entitlement.tier,
         "status": entitlement.status,
@@ -71,4 +73,6 @@ async def entitlement_by_subject(
         "cancel_at_period_end": entitlement.cancel_at_period_end,
         "org_id": str(membership.org_id),
         "account_id": str(user.id),
+        "email": user.email,
+        "org_name": org.name,
     }
