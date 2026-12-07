@@ -22,7 +22,6 @@ from app.schemas.common import MessageResponse
 from app.schemas.token import TokenPayload
 from app.security.dependencies import get_current_user, require_platform_operator
 from app.services.removal_service import RemovalService, RemovalRefusal
-from app.services.stripe_gateway import StripeGateway, get_stripe_gateway
 
 router = APIRouter()
 
@@ -160,7 +159,7 @@ class StepsView(RemovalModel):
     prepare: StepView
     uam_delete: StepView
     entra_delete: StepView
-    core_erase: StepView
+    product_erase: StepView
 
 
 class PreviewTarget(RemovalModel):
@@ -189,6 +188,7 @@ class ReceiptView(RemovalModel):
     created_at: str
     preview_expires_at: str
     completed_at: str
+    operator_user_id: str
     steps: StepsView
     next: None
 
@@ -205,6 +205,7 @@ class OperationView(RemovalModel):
     created_at: str
     preview_expires_at: str
     completed_at: None
+    operator_user_id: str
     steps: StepsView
     next: str
     target: FrozenTarget
@@ -223,17 +224,16 @@ async def active_operator(
 
 async def removal_service(
     request: Request,
-    _=Depends(active_operator),
+    operator: User = Depends(active_operator),
     session: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
-    stripe: StripeGateway = Depends(get_stripe_gateway),
 ):
     allowed = {"product"} if request.url.path.endswith("/admin/accounts") else set()
     if set(request.query_params) - allowed or any(len(request.query_params.getlist(k)) != 1 for k in request.query_params):
         raise HTTPException(422, detail="Unexpected query parameters")
     if request.method == "GET" and await request.body():
         raise HTTPException(422, detail="Unexpected body")
-    return RemovalService(session, settings, stripe)
+    return RemovalService(session, settings, operator.id)
 
 
 @router.get("/admin/accounts", response_model=AccountsView)
@@ -257,7 +257,7 @@ async def removal_status(operation_id: OperationId, service: RemovalService = De
     return await service.status(operation_id)
 
 
-@router.post("/admin/account-removals/{operation_id}/core-completion", response_model=ReceiptView)
+@router.post("/admin/account-removals/{operation_id}/product-completion", response_model=ReceiptView)
 async def complete_removal(operation_id: OperationId, data: CompletionRequest, request: Request,
                            service: RemovalService = Depends(removal_service)):
     return await service.complete(operation_id, data, request.headers.get("X-Removal-Proof-Time"),

@@ -6,7 +6,7 @@ import logging
 import math
 import time
 import uuid
-from urllib.parse import urlsplit, parse_qsl
+from urllib.parse import urlsplit, parse_qsl, urlencode, quote
 
 import httpx
 
@@ -130,7 +130,13 @@ class GraphGateway:
     async def discover(self, email, linked_ids):
         self.configured()
         found = set()
-        url = "https://graph.microsoft.com/v1.0/users?$select=id,identities"
+        # Graph filters on the exact local-account identity; never page through the whole tenant.
+        # OData string literals escape a single quote by doubling it.
+        literal = lambda value: "'" + value.replace("'", "''") + "'"
+        query = urlencode({"$select": "id,identities", "$filter": (
+            f"identities/any(c:c/issuerAssignedId eq {literal(email)} and "
+            f"c/issuer eq {literal(self.settings.REMOVAL_GRAPH_IDENTITY_ISSUER)})")}, quote_via=quote, safe="$,")
+        url = "https://graph.microsoft.com/v1.0/users?" + query
         seen = set()
         while url is not None:
             key = self._page_url(url)

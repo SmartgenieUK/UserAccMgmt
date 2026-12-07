@@ -75,7 +75,7 @@ async def test_exact_verified_paged_set(removal_env, monkeypatch, mutation):
         assert len(scanned) == 3, "exact Graph set: consume every page including empty terminal page"
         assert any(urlsplit(url).path == f"/v1.0/users/{absent_link}" for _, url in e.graph.calls)
         operation_id = data["operation_id"]
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         assert all(obj["id"] in e.graph.objects for obj in controls), "exact Graph set: mail, alias, partial and foreign-issuer controls must survive"
         assert {urlsplit(url).path.rsplit("/", 1)[-1] for _, url in e.graph.mutations} == {first, second}
         _receipt(_expect(await e.complete(operation_id), 200))
@@ -134,7 +134,7 @@ async def test_delete_confirmed_absence(removal_env, monkeypatch, mutation):
         await e.reset()
         operation_id = await e.start()
         e.graph.calls.clear()
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         for object_id in e.object_ids:
             actions = [method for method, url in e.graph.calls if urlsplit(url).path == f"/v1.0/users/{object_id}"]
             assert actions[-3:] == ["GET", "DELETE", "GET"], "confirmed Graph absence: GET/DELETE/GET404 is required"
@@ -151,7 +151,7 @@ async def test_delete_confirmed_absence(removal_env, monkeypatch, mutation):
         e.graph.objects.pop(second, None)
         e.graph.overrides.clear()
         e.graph.calls.clear()
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         assert not e.graph.mutations, "confirmed Graph absence: retry GET404 must not issue DELETE"
         op = await e.operation(operation_id)
         objects = {o["object_id"]: o for o in op["entra_objects"]}
@@ -163,10 +163,10 @@ async def test_delete_confirmed_absence(removal_env, monkeypatch, mutation):
         response = await e.execute(operation_id)
         op = await e.operation(operation_id)
         assert response.status_code == 503 and op["entra_delete_state"] != "done", "confirmed Graph absence: 204 alone must leave stage unfinished"
-        assert op["core_erase_state"] == "pending" and op["state"] != "complete"
+        assert op["product_erase_state"] == "pending" and op["state"] != "complete"
         assert any(o["state"] != "done" for o in op["entra_objects"])
         e.graph.delete_keeps_object = False
-        await e.awaiting_core(operation_id)
+        await e.awaiting_product(operation_id)
         _receipt(_expect(await e.complete(operation_id), 200))
 
     await _run(e, monkeypatch, mutation, witness, "confirmed Graph absence:")
@@ -207,7 +207,7 @@ async def test_graph_failures(removal_env, monkeypatch, mutation):
             op = await e.operation(operation_id)
             assert op["uam_delete_state"] == "done"
             assert op["entra_delete_state"] != "done" and op["entra_delete_finished_at"] is None
-            assert op["core_erase_state"] == "pending" and op["scope_snapshot"] is not None
+            assert op["product_erase_state"] == "pending" and op["scope_snapshot"] is not None
             assert next(o for o in op["entra_objects"] if o["object_id"] == object_id)["state"] != "done"
     for status, body, reason in ((401, {}, "graph_unauthorized"), (403, {}, "graph_forbidden"),
                                  (503, {}, "graph_unavailable"), (200, {}, "graph_invalid_response"),
@@ -241,7 +241,7 @@ async def test_credentials_and_nextlinks(removal_env, monkeypatch, mutation):
         # A second authenticated scan should reuse the unexpired token where
         # the gateway is retained; never persist the token to the journal.
         op_id = response.json()["operation_id"]
-        await e.awaiting_core(op_id)
+        await e.awaiting_product(op_id)
         op = await e.operation(op_id)
         assert GRAPH_TOKEN not in str(op) and GRAPH_SECRET not in str(op)
         for link in (
@@ -263,8 +263,12 @@ async def test_credentials_and_nextlinks(removal_env, monkeypatch, mutation):
             assert all(u.scheme == "https" and u.netloc == "graph.microsoft.com" and u.path == "/v1.0/users" for u in contacted), "Graph credential boundary: nextLink must never forward credentials to another origin or path"
             _refusal(response, "graph_invalid_response", 503)
             assert await e.snapshot() == before and not e.graph.mutations
+        # A nextLink back to the original filtered query (parameters reordered) is a loop.
+        original = str(httpx.URL("https://graph.microsoft.com/v1.0/users", params={
+            "$filter": f"identities/any(c:c/issuerAssignedId eq '{e.target['email']}' and c/issuer eq '{ISSUER}')",
+            "$select": "id,identities"}))
         for malformed in (
-            [_page([], "https://graph.microsoft.com/v1.0/users?page=0&$select=id,identities")],
+            [_page([], original)],
             [_page([], "https://graph.microsoft.com/v1.0/users?page=1"), {"missing_value": []}],
             [_page([], "https://graph.microsoft.com/v1.0/users?page=1"), _page([], "https://graph.microsoft.com/v1.0/users?page=1")],
         ):

@@ -25,9 +25,9 @@ from app.services.graph_gateway import GraphGateway, GraphError
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
 
-STAGES = ("prepare", "uam_delete", "entra_delete", "core_erase")
+STAGES = ("prepare", "uam_delete", "entra_delete", "product_erase")
 SUCCESS = {"prepare": "deactivated_tokens_revoked", "uam_delete": "deleted_verified",
-           "entra_delete": "confirmed_absent", "core_erase": "erased_verified"}
+           "entra_delete": "confirmed_absent", "product_erase": "erased_verified"}
 
 
 class RemovalRefusal(Exception):
@@ -61,10 +61,16 @@ def snapshot_rows(rows, fields):
 
 
 class RemovalService:
-    def __init__(self, session, settings, stripe):
-        self.session, self.settings, self.stripe = session, settings, stripe
+    def __init__(self, session, settings, operator_id):
+        self.session, self.settings, self.operator_id = session, settings, operator_id
         self.graph = GraphGateway(settings)
-        self.entitlements = EntitlementService(session, settings, AuditService(session, settings))
+        self.audit = AuditService(session, settings)
+        self.entitlements = EntitlementService(session, settings, self.audit)
+
+    async def _audit(self, action, op):
+        # The acting operator and the operation only: never the removed customer's data.
+        await self.audit.log_event(action=action, user_id=str(self.operator_id),
+                                   metadata={"operation_id": str(op.id), "product": op.product})
 
     async def _transaction(self):
         # Authority was established using this session, with no mutations. End
@@ -151,29 +157,10 @@ class RemovalService:
         entitlement = await self.entitlements.resolve(str(org.id), product)
         if entitlement.tier != "lite":
             raise RemovalRefusal("paid_plan")
-        customers = {s.stripe_customer_id for s in subs if s.stripe_customer_id}
-        if org.stripe_customer_id:
-            customers.add(org.stripe_customer_id)
-        if len(customers) > 1 or (not customers and any(s.stripe_subscription_id for s in subs)):
-            raise RemovalRefusal("billing_ambiguous")
-        return next(iter(customers), None)
-
-    async def _billing(self, customer):
-        if customer is None:
-            return
-        try:
-            checkouts = self.stripe.list_open_checkout_sessions(customer)
-            subscriptions = self.stripe.list_subscriptions(customer)
-        except Exception:
-            raise RemovalRefusal("stripe_unavailable", 503) from None
-        if (not isinstance(checkouts, list) or any(not isinstance(c, dict) for c in checkouts) or
-                not isinstance(subscriptions, list) or any(not isinstance(s, dict) or
-                not isinstance(s.get("status"), str) for s in subscriptions)):
-            raise RemovalRefusal("stripe_unavailable", 503)
-        if checkouts:
-            raise RemovalRefusal("open_checkout")
-        if any(s["status"] not in ("canceled", "incomplete_expired") for s in subscriptions):
-            raise RemovalRefusal("live_stripe_subscription")
+        # Slice 1 removes only accounts Stripe has never seen. Whether to delete a Stripe customer
+        # is an owner decision kept for the paid-account slice; until then UAM never calls Stripe here.
+        if org.stripe_customer_id or any(s.stripe_customer_id or s.stripe_subscription_id for s in subs):
+            raise RemovalRefusal("stripe_customer_exists")
 
     async def _discover(self, user, links):
         if links and self.settings.REMOVAL_GRAPH_TENANT_ID != self.settings.ENTRA_TENANT_ID:
@@ -205,22 +192,22 @@ class RemovalService:
                 AccountRemovalOperation.user_id == user_id, AccountRemovalOperation.state.in_(("preview", "running"))))
             data = await self._scope(user_id, memberships[0].org_id)
             user, org, members, subs, links, apps, scope = data
-            customer = await self._validate(*data[:6], product)
+            await self._validate(*data[:6], product)
             now = utcnow()
             if existing and (existing[0].state != "preview" or existing[0].prepare_state != "pending" or
                              existing[0].preview_expires_at > now):
                 raise RemovalRefusal("operation_exists", operation_id=str(existing[0].id))
-            await self._billing(customer)
             objects = await self._discover(user, links)
             if existing:
                 await self.session.execute(delete(AccountRemovalOperation).where(AccountRemovalOperation.id == existing[0].id))
             op = AccountRemovalOperation(id=uuid.uuid4(), product=product, state="preview", created_at=now,
                 updated_at=now, preview_expires_at=now + timedelta(minutes=15), user_id=user.id, org_id=org.id,
-                email=user.email, normalized_email=user.normalized_email, stripe_customer_id=customer,
+                email=user.email, normalized_email=user.normalized_email, operator_user_id=self.operator_id,
                 entra_tenant_id=self.settings.REMOVAL_GRAPH_TENANT_ID, scope_snapshot=scope,
                 entra_objects=[{"object_id": oid, "state": "pending", "outcome": None,
                                 "started_at": None, "finished_at": None} for oid in objects])
             self.session.add(op)
+            await self._audit("account_removal_previewed", op)
             await self.session.flush()
             answer = {"operation_id": str(op.id), "product": product, "state": "preview",
                       "preview_expires_at": stamp(op.preview_expires_at), "steps": self.steps(op),
@@ -248,7 +235,8 @@ class RemovalService:
     def view(self, op):
         result = {"operation_id": str(op.id), "product": op.product, "state": op.state,
                   "created_at": stamp(op.created_at), "preview_expires_at": stamp(op.preview_expires_at),
-                  "completed_at": stamp(op.completed_at), "steps": self.steps(op),
+                  "completed_at": stamp(op.completed_at), "operator_user_id": str(op.operator_user_id),
+                  "steps": self.steps(op),
                   "next": next((s for s in STAGES if getattr(op, s + "_state") != "done"), None)}
         if op.state != "complete":
             result["target"] = {"user_id": str(op.user_id), "org_id": str(op.org_id)}
@@ -279,10 +267,7 @@ class RemovalService:
         if (scope != expected_scope or user.email != op.email or user.normalized_email != op.normalized_email or
                 self.settings.REMOVAL_GRAPH_TENANT_ID != str(op.entra_tenant_id)):
             raise RemovalRefusal("target_changed")
-        customer = await self._validate(*data[:6], op.product)
-        if customer != op.stripe_customer_id:
-            raise RemovalRefusal("target_changed")
-        await self._billing(customer)
+        await self._validate(*data[:6], op.product)
         if not prepared:
             objects = await self._discover(user, links)
             if objects != [o["object_id"] for o in op.entra_objects]:
@@ -310,6 +295,7 @@ class RemovalService:
         op.state = "running"
         self._done(op, "prepare")
         user.updated_at = op.prepare_finished_at
+        await self._audit("account_removal_executed", op)
         await self.session.commit()
 
     def _inventory(self, op):
@@ -435,21 +421,21 @@ class RemovalService:
             raise RemovalRefusal("predecessor_incomplete")
         attempted_at = utcnow()
         try:
-            self._done(op, "core_erase")
-            op.core_erase_finished_at = finished
-            op.core_erase_started_at = min(op.core_erase_started_at, finished)
+            self._done(op, "product_erase")
+            op.product_erase_finished_at = finished
+            op.product_erase_started_at = min(op.product_erase_started_at, finished)
             op.state, op.completed_at = "complete", utcnow()
             op.user_id = None
             op.org_id = None
             op.email = None
             op.normalized_email = None
-            op.stripe_customer_id = None
             op.entra_tenant_id = None
             op.scope_snapshot = None
             op.entra_objects = None
+            await self._audit("account_removal_completed", op)
             await self.session.commit()
         except SQLAlchemyError:
-            op = await self._failure(operation_id, "core_erase", "storage_unavailable", attempted_at)
+            op = await self._failure(operation_id, "product_erase", "storage_unavailable", attempted_at)
             if op.state != "complete":
                 raise RemovalRefusal("storage_unavailable", 503, operation_id) from None
         return self.view(op)
