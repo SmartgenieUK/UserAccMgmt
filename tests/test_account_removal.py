@@ -277,6 +277,13 @@ class RemovalEnv:
                 Invitation(id=_id("email-only"), org_id=b["org_id"], inviter_user_id=b["user_id"],
                            email="  TARGET@REMOVAL.EXAMPLE  ", role=Role.MEMBER, token_hash="email", expires_at=expires),
             ])
+            # SQLAlchemy insertmanyvalues matches RETURNING sentinels before
+            # UUIDType bind coercion; explicit fixture PKs must be UUID objects.
+            for row in session.new:
+                for column in sa.inspect(type(row)).primary_key:
+                    value = getattr(row, column.key)
+                    if isinstance(value, str) and isinstance(getattr(column.type, "impl", None), sa.Uuid):
+                        setattr(row, column.key, uuid.UUID(value))
             await session.commit()
 
     async def snapshot(self, operations=True):
@@ -341,7 +348,7 @@ class RemovalEnv:
         data = _expect(await self.execute(operation_id), 200)
         assert data["state"] == "running" and data["next"] == "core_erase", "only core may certify its erasure"
         assert set(data) == RECEIPT_KEYS | {"target", "prepared_at"}
-        assert data["target"] == {k: self.target[k] for k in ("user_id", "org_id")}
+        assert data["target"] == {k: self.target[k] for k in ("user_id", "org_id")}, "same-email replacement: frozen UAM selectors must not change"
         assert data["prepared_at"] == data["steps"]["prepare"]["finished_at"]
         for stage, outcome in zip(STAGES[:3], ("deactivated_tokens_revoked", "deleted_verified", "confirmed_absent")):
             assert data["steps"][stage]["state"] == "done"
@@ -777,6 +784,9 @@ async def test_operator_authority(removal_env, monkeypatch, mutation):
                     ("POST", f"{ROOT}/{operation_id}/core-completion", None, proof_body),
                 )
                 for method, path, params, body in routes:
+                    if path.endswith("/core-completion"):
+                        # Core's finish must follow this matrix's execute/prepare.
+                        proof_body = body = {**body, "finished_at": _stamp()}
                     e.graph.calls.clear()
                     e.stripe["calls"].clear()
                     seen.clear()
@@ -1195,20 +1205,24 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
         assert await e.snapshot() == before
         await e.awaiting_core(operation_id)
         body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
+        proof_now = int(time.time())
         cases = [
             ({}, body),
             (e.proof(operation_id, body, key="wrong-synthetic-key"), body),
             (e.proof(_id("other-operation"), body), body),
-            (e.proof(operation_id, body, proof_time=int(time.time()) - 121), body),
-            (e.proof(operation_id, body, proof_time=int(time.time()) + 121), body),
+            (e.proof(operation_id, body, proof_time=proof_now - 121), body),
+            (e.proof(operation_id, body, proof_time=proof_now + 121), body),
             ({**e.proof(operation_id, body), "X-Removal-Proof": "not-a-hex-signature"}, body),
             ({**e.proof(operation_id, body), "X-Removal-Proof-Time": "not-an-integer"}, body),
         ]
-        for headers, payload in cases:
-            before = await e.snapshot()
-            response = await e.complete(operation_id, body=payload, proof=False, headers=headers)
-            assert response.status_code == 403, "core completion proof: operator bearer alone or invalid proof cannot certify erasure"
-            assert await e.snapshot() == before, "core completion proof: rejected proof cannot change row or scrub selectors"
+        # Keep +/-121 outside the window despite time spent in the matrix.
+        with monkeypatch.context() as proof_clock:
+            proof_clock.setattr(time, "time", lambda: proof_now)
+            for headers, payload in cases:
+                before = await e.snapshot()
+                response = await e.complete(operation_id, body=payload, proof=False, headers=headers)
+                assert response.status_code == 403, "core completion proof: operator bearer alone or invalid proof cannot certify erasure"
+                assert await e.snapshot() == before, "core completion proof: rejected proof cannot change row or scrub selectors"
         for field, value in (("product", "cloudgenie"), ("outcome", "not_verified"),
                              ("finished_at", _stamp(datetime.now(timezone.utc) + timedelta(days=1))),
                              ("finished_at", "2000-01-01T00:00:00Z"),
@@ -1285,7 +1299,7 @@ async def test_migration_shape(removal_env, monkeypatch, mutation):
     # Compare CHECK and index DDL on both definitions, not only token presence.
     from sqlalchemy.dialects import postgresql
     model_ddl = str(sa.schema.CreateTable(table).compile(dialect=postgresql.dialect())).lower()
-    normalize = lambda s: "".join(s.split()).replace('"', "")
+    normalize = lambda s: "".join(s.lower().split()).replace('"', "")
     for constraint in table.constraints:
         if isinstance(constraint, sa.CheckConstraint):
             assert normalize(str(constraint.sqltext)) in normalize(ddl)
@@ -1371,8 +1385,15 @@ def _code_mutant(patch, modules, predicate, replace, stats, *, innermost=False):
         if innermost:
             matches = [n for n in matches if not any(m is not n and m in list(ast.walk(n)) for m in matches)]
         candidates.extend((fn, tree, node) for node in matches)
-    assert len(candidates) == 1, f"mutation setup: expected one executable boundary, found {len(candidates)}"
-    fn, tree, target = candidates[0]
+    # Dependency factories bind the same code to several FastAPI routes.
+    # They are one lexical boundary; mutate every existing bound instance.
+    groups = {}
+    for candidate in candidates:
+        fn, _, node = candidate
+        groups.setdefault((fn.__code__, node.lineno, node.col_offset, type(node)), []).append(candidate)
+    assert len(groups) == 1, f"mutation setup: expected one executable boundary, found {len(groups)}"
+    equivalents = next(iter(groups.values()))
+    fn, tree, target = equivalents[0]
 
     class Change(ast.NodeTransformer):
         def visit(self, node):
@@ -1403,7 +1424,8 @@ def _code_mutant(patch, modules, predicate, replace, stats, *, innermost=False):
     root.body.insert(1 if root.body and isinstance(root.body[0], ast.Expr) and isinstance(root.body[0].value, ast.Constant) else 0, body)
     ast.fix_missing_locations(tree)
     exec(compile(tree, fn.__code__.co_filename, "exec"), namespace)
-    patch.setattr(fn, "__code__", namespace[fn.__name__].__code__)
+    for bound, _, _ in equivalents:
+        patch.setattr(bound, "__code__", namespace[fn.__name__].__code__)
 
 
 def _guard(patch, modules, reason, stats, *, test_contains=None):
@@ -1474,7 +1496,8 @@ def _mutation(e, patch, name):
         modules = ("app.security.dependencies",)
 
         def predicate(fn, node):
-            return isinstance(node, ast.If) and _has(node.test, needle) and (name == "U4" or fn.__name__ == "get_current_user")
+            return isinstance(node, ast.If) and _has(node.test, needle) and fn.__name__ == (
+                "_dependency" if name == "U4" else "get_current_user")
 
         def disable(node):
             node.test = ast.Constant(False)
@@ -1525,9 +1548,10 @@ def _mutation(e, patch, name):
                      and isinstance(n.func, ast.Attribute) and n.func.attr == "commit", flush, stats)
     elif name == "U9":
         original = AsyncSession.execute
+        commit_checkpoint = AsyncSession.commit
 
         async def premature(session, statement, *args, **kwargs):
-            if isinstance(statement, sa.sql.dml.Delete) and statement.whereclause is not None and not stats["hits"]:
+            if isinstance(statement, sa.sql.dml.Delete) and statement.whereclause is not None:
                 ops = (await original(session, sa.select(e.model))).scalars().all()
                 op = next((o for o in ops if o.prepare_state == "done" and o.uam_delete_state != "done"), None)
                 if op is not None:
@@ -1535,7 +1559,9 @@ def _mutation(e, patch, name):
                     op.uam_delete_state = "done"
                     op.uam_delete_outcome = "deleted_verified"
                     op.uam_delete_started_at = op.uam_delete_finished_at = datetime.now(timezone.utc)
-                    await session.commit()  # wrong: journal confirms before DELETE
+                    # Commit the mutant checkpoint before the witness's
+                    # later stage-commit fault can intercept it.
+                    await commit_checkpoint(session)  # wrong: confirms before DELETE
             return await original(session, statement, *args, **kwargs)
 
         patch.setattr(AsyncSession, "execute", premature)

@@ -371,7 +371,7 @@ def test_u3_wrong_down_revision_single_head():
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["20261207_000009"]  # CR-254 BRIEF-312 adds the account-removal migration after 000008
     assert script.get_revision(REVISION).down_revision == PREVIOUS
 
 
