@@ -793,7 +793,9 @@ async def test_operator_authority(removal_env, monkeypatch, mutation):
                     response = await e.client.request(method, path, headers={**headers, **e.proof(operation_id, proof_body)}, params=params, json=body)
                     if authority != "allowed":
                         assert response.status_code in (401, 403), f"operator authority: {authority} denied on {path}"
-                        assert set(response.json()) == {"detail"}
+                        # Acceptance round 1 (Amendment 1): dependency refusals use the closed removal envelope.
+                        assert response.json() == {"ok": False, "reason": "auth_invalid" if response.status_code == 401 else "forbidden"}
+                        assert response.headers.get("cache-control") == "no-store"
                         assert not e.graph.calls and not e.stripe["calls"], "operator authority: deny before provider reads"
                         assert all(tables <= {"users", "credentials"} for tables in seen), "operator authority: deny before target/operation reads"
                     else:
@@ -1254,96 +1256,108 @@ async def test_core_completion_proof(removal_env, monkeypatch, mutation):
     await _run(e, monkeypatch, mutation, witness, "core completion proof:")
 
 
-async def test_completion_replay_refused(removal_env):
-    e = await removal_env.reset()
-    operation_id = await e.start()
-    await e.awaiting_core(operation_id)
-    body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
-    headers = {**e.headers, **e.proof(operation_id, body)}
-    path = f"{ROOT}/{operation_id}/core-completion"
-    # Freeze the serialized request and proof headers for an identical replay.
-    request = {"headers": headers, "content": json.dumps(body)}
-    request["headers"] = {**headers, "Content-Type": "application/json"}
-    receipt = _expect(await e.client.post(path, **request), 200)
-    _receipt(receipt)
-    completed = await e.operation(operation_id)
-    assert all(completed[column] is None for column in SELECTORS)
-    before = await e.snapshot()
+@_variants("U20")
+async def test_completion_replay_refused(removal_env, monkeypatch, mutation):
+    e = removal_env
 
-    response = await e.client.post(path, **request)
-    assert response.status_code == 409, "completion replay must be refused after the operation is complete"
-    assert _expect(response, 409) == {"ok": False, "reason": "operation_complete"}
-    assert await e.operation(operation_id) == completed, "refused replay must leave the operation unchanged"
-    assert await e.snapshot() == before, "refused replay must leave all database rows unchanged"
-    assert _expect(await e.status(operation_id), 200) == receipt
-    assert _expect(await e.execute(operation_id), 200) == receipt
-    assert await e.snapshot() == before, "status and execute retries must preserve the scrubbed receipt"
+    async def witness():
+        e = await removal_env.reset()
+        operation_id = await e.start()
+        await e.awaiting_core(operation_id)
+        body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
+        headers = {**e.headers, **e.proof(operation_id, body)}
+        path = f"{ROOT}/{operation_id}/core-completion"
+        # Freeze the serialized request and proof headers for an identical replay.
+        request = {"headers": headers, "content": json.dumps(body)}
+        request["headers"] = {**headers, "Content-Type": "application/json"}
+        receipt = _expect(await e.client.post(path, **request), 200)
+        _receipt(receipt)
+        completed = await e.operation(operation_id)
+        assert all(completed[column] is None for column in SELECTORS)
+        before = await e.snapshot()
+
+        response = await e.client.post(path, **request)
+        assert response.status_code == 409, "completion replay must be refused after the operation is complete"
+        assert _expect(response, 409) == {"ok": False, "reason": "operation_complete"}
+        assert await e.operation(operation_id) == completed, "refused replay must leave the operation unchanged"
+        assert await e.snapshot() == before, "refused replay must leave all database rows unchanged"
+        assert _expect(await e.status(operation_id), 200) == receipt
+        assert _expect(await e.execute(operation_id), 200) == receipt
+        assert await e.snapshot() == before, "status and execute retries must preserve the scrubbed receipt"
+
+    await _run(e, monkeypatch, mutation, witness, "completion replay must be refused")
 
 
-async def test_closed_error_envelopes(removal_env, monkeypatch):
-    e = await removal_env.reset()
-    operation_id = await e.start()
-    name = "SYNTHETIC-PRIVATE-NAME-BRIEF312-ENVELOPE"
-    email = "synthetic-private-envelope-312@removal.example"
-    extra = "SYNTHETIC-PRIVATE-COMPLETION-BRIEF312-ENVELOPE"
-    secret = "SECRET-EXCEPTION-TEXT"
-    body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
-    responses = []
+@_variants("U21")
+async def test_closed_error_envelopes(removal_env, monkeypatch, mutation):
+    e = removal_env
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-        base_url="http://test",
-    ) as client:
-        response = await client.post(ROOT + "/preview", headers=e.headers,
-                                     json={"email": email, "product": e.product, "name": name})
-        responses.append(("malformed preview", response, 422, "invalid_request", (name, email)))
-        response = await client.post(
-            f"{ROOT}/{operation_id}/core-completion",
-            headers={**e.headers, **e.proof(operation_id, body)},
-            json={**body, "extra": extra},
-        )
-        responses.append(("malformed completion", response, 422, "invalid_request", (extra,)))
+    async def witness():
+        e = await removal_env.reset()
+        operation_id = await e.start()
+        name = "SYNTHETIC-PRIVATE-NAME-BRIEF312-ENVELOPE"
+        email = "synthetic-private-envelope-312@removal.example"
+        extra = "SYNTHETIC-PRIVATE-COMPLETION-BRIEF312-ENVELOPE"
+        secret = "SECRET-EXCEPTION-TEXT"
+        body = {"product": e.product, "outcome": "erased_verified", "finished_at": _stamp()}
+        responses = []
 
-        routes = (
-            ("GET", "/api/v1/admin/accounts", {"product": e.product}, None),
-            ("POST", ROOT + "/preview", None, {"email": e.target["email"], "product": e.product}),
-            ("POST", f"{ROOT}/{operation_id}/execute", None, {}),
-            ("GET", f"{ROOT}/{operation_id}", None, None),
-            ("POST", f"{ROOT}/{operation_id}/core-completion", None, body),
-        )
-        for authority, headers, status, reason in (
-            ("missing bearer", {}, 401, "auth_invalid"),
-            ("non-operator", e.token(e.other), 403, "forbidden"),
-        ):
-            for method, path, params, payload in routes:
-                actual_headers = dict(headers)
-                if path.endswith("/core-completion"):
-                    actual_headers.update(e.proof(operation_id, body))
-                response = await client.request(method, path, headers=actual_headers, params=params, json=payload)
-                responses.append((f"{authority}: {method} {path}", response, status, reason, ()))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            response = await client.post(ROOT + "/preview", headers=e.headers,
+                                         json={"email": email, "product": e.product, "name": name})
+            responses.append(("malformed preview", response, 422, "invalid_request", (name, email)))
+            response = await client.post(
+                f"{ROOT}/{operation_id}/core-completion",
+                headers={**e.headers, **e.proof(operation_id, body)},
+                json={**body, "extra": extra},
+            )
+            responses.append(("malformed completion", response, 422, "invalid_request", (extra,)))
 
-        service = importlib.import_module("app.services.removal_service").RemovalService
+            routes = (
+                ("GET", "/api/v1/admin/accounts", {"product": e.product}, None),
+                ("POST", ROOT + "/preview", None, {"email": e.target["email"], "product": e.product}),
+                ("POST", f"{ROOT}/{operation_id}/execute", None, {}),
+                ("GET", f"{ROOT}/{operation_id}", None, None),
+                ("POST", f"{ROOT}/{operation_id}/core-completion", None, body),
+            )
+            for authority, headers, status, reason in (
+                ("missing bearer", {}, 401, "auth_invalid"),
+                ("non-operator", e.token(e.other), 403, "forbidden"),
+            ):
+                for method, path, params, payload in routes:
+                    actual_headers = dict(headers)
+                    if path.endswith("/core-completion"):
+                        actual_headers.update(e.proof(operation_id, body))
+                    response = await client.request(method, path, headers=actual_headers, params=params, json=payload)
+                    responses.append((f"{authority}: {method} {path}", response, status, reason, ()))
 
-        async def unexpected(self, *args, **kwargs):
-            raise RuntimeError(secret)
+            service = importlib.import_module("app.services.removal_service").RemovalService
 
-        for method_name, method, path, payload in (
-            ("preview", "POST", ROOT + "/preview", {"email": e.target["email"], "product": e.product}),
-            ("status", "GET", f"{ROOT}/{operation_id}", None),
-        ):
-            with monkeypatch.context() as patch:
-                patch.setattr(service, method_name, unexpected)
-                response = await client.request(method, path, headers=e.headers, json=payload)
-            responses.append((f"unexpected {method_name} exception", response, 500, "internal_error", (secret,)))
+            async def unexpected(self, *args, **kwargs):
+                raise RuntimeError(secret)
 
-    # Exercise every route and exception path before checking the envelopes.
-    for label, response, status, reason, submitted_values in responses:
-        assert response.status_code == status, f"{label}: expected HTTP {status}, got {response.status_code}"
-        assert response.headers.get("cache-control") == "no-store", f"{label}: errors must not be cached"
-        assert response.json() == {"ok": False, "reason": reason}, f"{label}: error envelope must be closed"
-        assert "detail" not in response.json(), f"{label}: default FastAPI detail must not escape"
-        for value in submitted_values:
-            assert value not in response.text, f"{label}: submitted values and exception text must not escape"
+            for method_name, method, path, payload in (
+                ("preview", "POST", ROOT + "/preview", {"email": e.target["email"], "product": e.product}),
+                ("status", "GET", f"{ROOT}/{operation_id}", None),
+            ):
+                with monkeypatch.context() as patch:
+                    patch.setattr(service, method_name, unexpected)
+                    response = await client.request(method, path, headers=e.headers, json=payload)
+                responses.append((f"unexpected {method_name} exception", response, 500, "internal_error", (secret,)))
+
+        # Exercise every route and exception path before checking the envelopes.
+        for label, response, status, reason, submitted_values in responses:
+            assert response.status_code == status, f"{label}: expected HTTP {status}, got {response.status_code}"
+            assert response.headers.get("cache-control") == "no-store", f"{label}: errors must not be cached"
+            assert response.json() == {"ok": False, "reason": reason}, f"{label}: error envelope must be closed"
+            assert "detail" not in response.json(), f"{label}: default FastAPI detail must not escape"
+            for value in submitted_values:
+                assert value not in response.text, f"{label}: submitted values and exception text must not escape"
+
+    await _run(e, monkeypatch, mutation, witness, "malformed preview: error envelope must be closed")
 
 
 @_variants()
@@ -1754,6 +1768,24 @@ def _mutation(e, patch, name):
             return node
 
         _code_mutant(patch, removal, lambda fn, n: bool(list(read_pair(n))), reverse_reads, stats)
+    elif name == "U20":
+        def predicate(fn, node):
+            return (fn.__name__ == "complete" and isinstance(node, ast.If) and
+                    any(isinstance(n, ast.Constant) and n.value == "operation_complete"
+                        for statement in node.body for n in ast.walk(statement)))
+
+        _code_mutant(patch, removal, predicate,
+                     lambda node: ast.parse("if op.state == 'complete':\n    return self.view(op)").body[0], stats)
+    elif name == "U21":
+        from fastapi.exception_handlers import request_validation_exception_handler
+        from app.api.v1.admin import RemovalRoute
+
+        async def default_validation(self, request, exc):
+            stats["hits"] += 1
+            return await request_validation_exception_handler(request, exc)
+
+        patch.setattr(RemovalRoute, "validation_error", default_validation)
+        stats["applied"] = 1
     elif name == "G1":
         _code_mutant(patch, graph, lambda fn, n: isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and
                      n.func.attr == "get" and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "@odata.nextLink",

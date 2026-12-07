@@ -426,11 +426,11 @@ class RemovalService:
         await self._transaction()
         op = await self._operation(operation_id)
         self._proof(operation_id, op, body, proof_time, proof)
+        if op.state == "complete":
+            raise RemovalRefusal("operation_complete")
         finished = datetime.fromisoformat(body.finished_at.replace("Z", "+00:00"))
         if finished > utcnow() or (op.prepare_finished_at and finished < op.prepare_finished_at):
             raise RemovalRefusal("target_changed")
-        if op.state == "complete":
-            return self.view(op)
         if any(getattr(op, stage + "_state") != "done" for stage in STAGES[:3]):
             raise RemovalRefusal("predecessor_incomplete")
         attempted_at = utcnow()

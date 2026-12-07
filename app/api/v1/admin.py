@@ -6,13 +6,13 @@ import uuid
 
 from fastapi import APIRouter, Depends, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, AfterValidator, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
@@ -50,11 +50,13 @@ async def disable_user(
     return MessageResponse(message="User updated")
 
 
-# Removal is a separate operator surface. Authentication failures and request
-# validation errors carry the same no-store policy as successful answers.
+# Removal is a separate operator surface with closed errors and no-store answers.
 
 
 class RemovalRoute(APIRoute):
+    async def validation_error(self, request, exc):
+        return JSONResponse({"ok": False, "reason": "invalid_request"}, status_code=422)
+
     def get_route_handler(self):
         original = super().get_route_handler()
 
@@ -66,12 +68,16 @@ class RemovalRoute(APIRoute):
                 if exc.operation_id is not None:
                     body["operation_id"] = exc.operation_id
                 response = JSONResponse(body, status_code=exc.status)
-            except HTTPException as exc:
-                response = await http_exception_handler(request, exc)
+            except StarletteHTTPException as exc:
+                reason = {401: "auth_invalid", 403: "forbidden", 422: "invalid_request"}.get(exc.status_code)
+                response = JSONResponse({"ok": False, "reason": reason or "internal_error"},
+                                        status_code=exc.status_code if reason else 500)
             except RequestValidationError as exc:
-                response = await request_validation_exception_handler(request, exc)
+                response = await self.validation_error(request, exc)
             except SQLAlchemyError:
                 response = JSONResponse({"ok": False, "reason": "storage_unavailable"}, status_code=503)
+            except Exception:
+                response = JSONResponse({"ok": False, "reason": "internal_error"}, status_code=500)
             response.headers["Cache-Control"] = "no-store"
             return response
 
