@@ -92,13 +92,35 @@ async def test_active_pro_subscription_resolves_for_the_linked_person(svc, db_se
 
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body) == {"tier", "status", "expires_at", "cancel_at_period_end", "org_id", "account_id"}
+    assert set(body) == {
+        "tier", "status", "expires_at", "cancel_at_period_end", "org_id", "account_id", "email", "org_name"
+    }
     assert body["tier"] == "pro"
     assert body["status"] == "active"
     assert body["org_id"] == str(primary.id)
     assert body["account_id"] == str(user.id)  # the person, not the org
     assert body["expires_at"] is not None
     assert body["cancel_at_period_end"] is False
+    assert body["email"] == "ada@example.com"
+    assert body["org_name"] == "Primary"  # the primary org's name, never the other org's
+
+
+async def test_email_and_org_name_are_the_stored_values_unchanged(svc, db_session):
+    # CR-256: generic account facts. The stored email (its case kept) and a JIT placeholder org name
+    # come back exactly as stored; UAM adds no display or rename logic.
+    user = User(email="Grace.Hopper@Example.com", normalized_email="grace.hopper@example.com", is_verified=True)
+    org = Organization(name="Grace Hopper's Org", slug="grace-hoppers-org")
+    db_session.add_all([user, org])
+    await db_session.flush()
+    db_session.add(Membership(user_id=user.id, org_id=org.id, role=Role.ADMIN))
+    db_session.add(ExternalIdentity(user_id=user.id, provider=ExternalProvider.ENTRA_EXTERNAL, provider_user_id=OID, email=user.email))
+    await db_session.commit()
+
+    body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
+
+    assert body["tier"] == "lite"
+    assert body["email"] == "Grace.Hopper@Example.com"
+    assert body["org_name"] == "Grace Hopper's Org"
 
 
 async def test_a_pending_cancellation_is_returned_with_the_period_end(svc, db_session):
