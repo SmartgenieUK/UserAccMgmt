@@ -12,7 +12,7 @@ from app.db.session import get_session
 from app.models import ExternalIdentity, Organization, User
 from app.models.enums import ExternalProvider
 from app.services.audit_service import AuditService
-from app.services.entitlement_service import EntitlementService
+from app.services.entitlement_service import FREE_TIER, EntitlementService
 from app.services.identity_link_service import IdentityLinkService
 
 router = APIRouter()
@@ -37,7 +37,8 @@ async def entitlement_by_subject(
     entra_external link (or a deactivated user) -> 404; this path never creates a user. Tier/status/expiry come from
     EntitlementService.resolve on the person's primary org; account_id is the person's UAM user id, so each
     person is their own audit actor in DevGenie. email and org_name (CR-256) are the stored User.email and the
-    primary org's Organization.name, as generic account facts for any app. Read-only.
+    primary org's Organization.name, as generic account facts for any app; source is the entitling
+    subscription's own source ("stripe" | "manual"), null on lite. Read-only.
     """
     expected = settings.DEVGENIE_SERVICE_SECRET
     if not expected:
@@ -71,6 +72,8 @@ async def entitlement_by_subject(
         "status": entitlement.status,
         "expires_at": entitlement.expires_at.isoformat() if entitlement.expires_at else None,
         "cancel_at_period_end": entitlement.cancel_at_period_end,
+        # Only the entitling subscription has a source; lite (no row, or a lapsed one) names none.
+        "source": entitlement.source if entitlement.tier != FREE_TIER else None,
         "org_id": str(membership.org_id),
         "account_id": str(user.id),
         "email": user.email,
