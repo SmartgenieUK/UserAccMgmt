@@ -834,8 +834,11 @@ async def test_a_foreign_checkout_is_a_recorded_no_op(client, db_session, admin,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ["customer.subscription.updated", "customer.subscription.deleted"])
-async def test_a_foreign_subscription_event_is_a_recorded_no_op(client, db_session, admin, billing_settings, event_type):
-    body = {"id": "sub_foreign", "status": "active", "metadata": FOREIGN_METADATA,
+# SmartConsent stamps {lead_id, plan} on its checkout and nothing on its subscription (no subscription_data),
+# so its real subscription events carry empty metadata.
+@pytest.mark.parametrize("metadata", [{}, FOREIGN_METADATA])
+async def test_a_foreign_subscription_event_is_a_recorded_no_op(client, db_session, admin, billing_settings, event_type, metadata):
+    body = {"id": "sub_foreign", "status": "active", "metadata": metadata,
             "items": {"data": [{"price": {"id": "price_smartconsent"}}]}}
     res = await _post(client, {"id": "evt_foreign_sub", "type": event_type, "data": {"object": body}})
     assert res.status_code == 200, res.text
