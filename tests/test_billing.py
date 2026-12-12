@@ -1230,7 +1230,9 @@ async def test_bug08_f3_a_later_event_for_the_replaced_subscription_is_unknown(c
     gw.seed("sub_evt_f3rep", status="active", period_end=FUTURE)
     assert (await _post(client, _checkout_event("evt_f3rep", admin["org_id"]))).status_code == 200
     gw.seed("sub_old", status="active")
-    res = await _post(client, _updated_event("evt_f3_old", "sub_old", status="active"))
+    # The replaced subscription is still UAM's: it carries the metadata UAM stamped at its checkout.
+    res = await _post(client, _updated_event("evt_f3_old", "sub_old", status="active",
+                                             metadata={"org_id": admin["org_id"], "price_id": "price_pro"}))
     assert res.status_code == 500 and res.json()["error"]["message"] == "unknown_subscription"
 
 
