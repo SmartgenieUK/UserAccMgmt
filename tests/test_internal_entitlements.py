@@ -70,10 +70,10 @@ async def _linked_user(db_session, *, oid=OID, email="ada@example.com"):
     return user, primary, other
 
 
-async def _subscribe(db_session, org, *, tier="pro", status="active", period_end=None):
+async def _subscribe(db_session, org, *, tier="pro", status="active", period_end=None, source="manual"):
     plan = (await db_session.execute(select(Plan).where(Plan.product == PRODUCT, Plan.code == tier))).scalar_one()
     db_session.add(
-        Subscription(org_id=org.id, product=PRODUCT, plan_id=plan.id, status=status, source="manual", current_period_end=period_end)
+        Subscription(org_id=org.id, product=PRODUCT, plan_id=plan.id, status=status, source=source, current_period_end=period_end)
     )
     await db_session.commit()
 
@@ -92,13 +92,35 @@ async def test_active_pro_subscription_resolves_for_the_linked_person(svc, db_se
 
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body) == {"tier", "status", "expires_at", "cancel_at_period_end", "org_id", "account_id"}
+    assert set(body) == {
+        "tier", "status", "expires_at", "cancel_at_period_end", "source", "org_id", "account_id", "email", "org_name"
+    }
     assert body["tier"] == "pro"
     assert body["status"] == "active"
     assert body["org_id"] == str(primary.id)
     assert body["account_id"] == str(user.id)  # the person, not the org
     assert body["expires_at"] is not None
     assert body["cancel_at_period_end"] is False
+    assert body["email"] == "ada@example.com"
+    assert body["org_name"] == "Primary"  # the primary org's name, never the other org's
+
+
+async def test_email_and_org_name_are_the_stored_values_unchanged(svc, db_session):
+    # CR-256: generic account facts. The stored email (its case kept) and a JIT placeholder org name
+    # come back exactly as stored; UAM adds no display or rename logic.
+    user = User(email="Grace.Hopper@Example.com", normalized_email="grace.hopper@example.com", is_verified=True)
+    org = Organization(name="Grace Hopper's Org", slug="grace-hoppers-org")
+    db_session.add_all([user, org])
+    await db_session.flush()
+    db_session.add(Membership(user_id=user.id, org_id=org.id, role=Role.ADMIN))
+    db_session.add(ExternalIdentity(user_id=user.id, provider=ExternalProvider.ENTRA_EXTERNAL, provider_user_id=OID, email=user.email))
+    await db_session.commit()
+
+    body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
+
+    assert body["tier"] == "lite"
+    assert body["email"] == "Grace.Hopper@Example.com"
+    assert body["org_name"] == "Grace Hopper's Org"
 
 
 async def test_a_pending_cancellation_is_returned_with_the_period_end(svc, db_session):
@@ -110,6 +132,23 @@ async def test_a_pending_cancellation_is_returned_with_the_period_end(svc, db_se
     await db_session.commit()
     body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
     assert body["tier"] == "pro" and body["cancel_at_period_end"] is True and body["expires_at"] is not None
+
+
+async def test_a_stripe_subscription_names_stripe_as_its_source(svc, db_session):
+    # CR-256: a renewing Stripe subscription and a dated manual grant both have cancel_at_period_end=false;
+    # source is how a client tells them apart.
+    _, primary, _ = await _linked_user(db_session)
+    await _subscribe(db_session, primary, period_end=utcnow() + timedelta(days=30), source="stripe")
+    body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
+    assert body["tier"] == "pro" and body["source"] == "stripe" and body["cancel_at_period_end"] is False
+
+
+async def test_a_dated_manual_grant_names_manual_as_its_source(svc, db_session):
+    _, primary, _ = await _linked_user(db_session)
+    await _subscribe(db_session, primary, period_end=utcnow() + timedelta(days=30), source="manual")
+    body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
+    assert body["tier"] == "pro" and body["source"] == "manual"
+    assert body["expires_at"] is not None and body["cancel_at_period_end"] is False
 
 
 async def test_trialing_counts_as_entitled(svc, db_session):
@@ -127,12 +166,14 @@ async def test_lapsed_subscription_returns_what_resolve_returns(svc, db_session,
     assert r.status_code == 200
     body = r.json()
     assert body["tier"] == "lite" and body["status"] == status and body["expires_at"] is None
+    assert body["source"] is None  # a lapsed row does not entitle, so it names no source
 
 
 async def test_no_subscription_is_lite(svc, db_session):
     await _linked_user(db_session)
     body = (await svc.get(ENDPOINT, params=_params(), headers={"X-Service-Secret": SECRET})).json()
     assert body["tier"] == "lite" and body["status"] == "none"
+    assert body["source"] is None
 
 
 async def test_unknown_oid_is_404_and_creates_no_user(svc, db_session):
