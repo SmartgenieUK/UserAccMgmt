@@ -16,6 +16,19 @@ from app.utils.time import utcnow
 from app.utils.validation import slugify
 
 
+async def available_slug(session: AsyncSession, name: str) -> str:
+    """The name's slug, or, when another org already has it, the slug plus a short random suffix.
+
+    For orgs UAM names itself (a personal org at first sign-in or sign-up), where a clash with someone else's
+    org of the same name must never fail the sign-in.
+    """
+    base = slugify(name)
+    slug = base
+    while (await session.execute(select(Organization.id).where(Organization.slug == slug))).first():
+        slug = f"{base}-{secrets.token_hex(3)}"
+    return slug
+
+
 class OrgService:
     def __init__(self, session: AsyncSession, settings: Settings, email_service: EmailService):
         self.session = session

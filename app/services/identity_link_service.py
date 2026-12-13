@@ -7,7 +7,7 @@ from app.core.exceptions import AuthError
 from app.models import ExternalIdentity, Membership, Organization, User
 from app.models.enums import ExternalProvider, Role
 from app.utils.security import normalize_email
-from app.utils.validation import slugify
+from app.services.org_service import available_slug
 
 
 class IdentityLinkService:
@@ -95,7 +95,7 @@ class IdentityLinkService:
         if existing.scalars().first():
             return
         name = f"{user.display_name or user.email}'s Org"
-        org = Organization(name=name, slug=slugify(name))
+        org = Organization(name=name, slug=await available_slug(self.session, name))
         self.session.add(org)
         await self.session.flush()
         self.session.add(Membership(user_id=user.id, org_id=org.id, role=Role.ADMIN))

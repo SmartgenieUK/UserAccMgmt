@@ -17,7 +17,7 @@ from app.services.email_service import EmailService
 from app.services.audit_service import AuditService
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
-from app.utils.validation import slugify
+from app.services.org_service import available_slug
 
 
 class AuthService:
@@ -293,8 +293,7 @@ class AuthService:
 
     async def _create_default_org(self, user: User, org_name: str | None) -> Organization:
         name = org_name or f"{user.display_name or user.email}'s Org"
-        slug = slugify(name)
-        org = Organization(name=name, slug=slug)
+        org = Organization(name=name, slug=await available_slug(self.session, name))
         self.session.add(org)
         await self.session.flush()
         return org
