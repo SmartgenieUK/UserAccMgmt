@@ -6,6 +6,7 @@ Production-grade, reusable account and identity service built with FastAPI, Post
 - See `docs/ARCHITECTURE_OVERVIEW.md` for system architecture, runtime flows, data model, and security design.
 - See `docs/IAC_ARCHITECTURE.md` for Terraform/Azure infrastructure architecture, resource graph, variables, and operations.
 - See `docs/OPERATIONAL_RUNBOOK.md` for day-2 operations, incident playbooks, rotations, and release/rollback procedures.
+- See `docs/INTEGRATION_GUIDE.md` if your app signs people in through UAM: sign-in routes, account types, and every error code with what to show.
 - See `docs/USER_GUIDE.md` for account lifecycle, organization workflows, admin actions, and API usage examples.
 - See `docs/DEPLOYMENT_GUIDE.md` for local Docker deployment, Azure IaC provisioning, and Container Apps rollout.
 
