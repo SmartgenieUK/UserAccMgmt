@@ -345,14 +345,17 @@ curl "http://localhost:8000/api/v1/help"
 
 ## 12. Common Errors
 
-- `401 auth_failed` / `Invalid credentials`: bad credentials or invalid token.
+For every sign-in and reset error code and what an app should show, see `docs/INTEGRATION_GUIDE.md`.
+
+- `401 invalid_credentials`: wrong email or password, no account, or an account with no UAM password (made by Entra, Microsoft or Google sign-in; set one with password reset).
+- `401` `{"detail": "Not authenticated"}` / `"Invalid or expired token"`: missing, invalid or expired access token.
 - `401 email_not_verified`: verify email before login.
 - `401 account_locked`: too many failed logins; wait for lockout window.
-- `401 invalid_otp` / `otp_expired`: OTP code was wrong or past its TTL — request a fresh one.
+- `422 otp_invalid` (`401` from `/oauth/verify`): the code is wrong, already used or past its 10-minute TTL — request a fresh one.
 - `401 invalid_client`: client_id/secret wrong or application disabled.
 - `403 forbidden` / `Insufficient permissions`: role or scope does not allow action.
 - `403 admin_required`: endpoint requires admin role in the target organization.
-- `403 email_domain_blocked`: recipient email domain is not in `ALLOWED_EMAIL_DOMAINS`.
+- `422 email_domain_not_allowed`: the email domain is not in `ALLOWED_EMAIL_DOMAINS`.
 - `409 email_exists`: email already registered.
 - `422 validation_error`: request format or field value invalid.
 - `429 rate_limited`: request frequency exceeded (global, per-endpoint, or per-recipient).
