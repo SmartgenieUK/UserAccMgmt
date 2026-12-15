@@ -104,14 +104,14 @@ def env(client, fake_redis, rsa_keypair, monkeypatch):
         def operators(self, *user_ids: str) -> None:
             state["settings"] = state["settings"].model_copy(update={"PLATFORM_OPERATOR_USER_IDS": list(user_ids)})
 
-        async def oauth_signup(self, oid: str, email: str) -> dict:
+        async def oauth_signup(self, oid: str, email: str, name: str | None = None) -> dict:
             now = int(time.time())
             state["id_token"] = jwt.encode(
                 {"iss": ISSUER, "aud": CLIENT_ID, "sub": f"pw-{oid}", "oid": oid, "iat": now, "exp": now + 300},
                 private_pem,
                 algorithm="RS256",
             )
-            state["userinfo"] = {"sub": f"pw-{oid}", "email": email, "email_verified": True, "name": email}
+            state["userinfo"] = {"sub": f"pw-{oid}", "email": email, "email_verified": True, "name": name or email}
             fake_redis.store[f"oauth:state:st-{oid}"] = json.dumps({"code_verifier": "v", "redirect_uri": "http://cb"})
             r = await client.post("/api/v1/oauth/entra_external/callback", json={"code": "c", "state": f"st-{oid}"})
             assert r.status_code == 200, r.text
