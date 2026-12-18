@@ -590,6 +590,17 @@ def test_checkout_session_offers_promotion_codes_and_always_collects_a_card(monk
     assert "payment_method_collection" not in seen  # Stripe's default: a card even on a 100%-off code
 
 
+def test_checkout_session_charges_vat_on_top_from_the_buyers_billing_address(monkeypatch):
+    # Live prices are tax-exclusive: Stripe Tax adds VAT, which needs the buyer's address on the existing customer.
+    seen = _capture(monkeypatch, _stripe.checkout.Session, "create", _types.SimpleNamespace(url="https://checkout.stripe.test/s"))
+    StripeGateway(get_settings()).create_checkout_session(
+        customer_id="cus_1", price_id="price_pro", success_url="http://s", cancel_url="http://c", metadata={"org_id": "o"}
+    )
+    assert seen["automatic_tax"] == {"enabled": True}
+    assert seen["billing_address_collection"] == "required"
+    assert seen["customer_update"] == {"address": "auto"}
+
+
 def test_a_new_stripe_customer_carries_the_buyers_email(monkeypatch):
     seen = _capture(monkeypatch, _stripe.Customer, "create", _types.SimpleNamespace(id="cus_new"))
     cid = StripeGateway(get_settings()).create_customer(name="Acme", email="buyer@example.com", metadata={"org_id": "o"})
@@ -761,7 +772,9 @@ async def test_a_fully_discounted_checkout_activates(client, db_session, admin, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ["customer.subscription.updated", "customer.subscription.deleted"])
 async def test_subscription_event_before_its_checkout_fails_loud_then_applies(client, db_session, admin, billing_settings, event_type):
-    early = {"id": "evt_early", "type": event_type, "data": {"object": {"id": "sub_evt_chk", "status": "past_due"}}}
+    # UAM's own subscription carries the metadata UAM stamped at checkout (subscription_data), as in Stripe.
+    early = {"id": "evt_early", "type": event_type, "data": {"object": {
+        "id": "sub_evt_chk", "status": "past_due", "metadata": {"org_id": admin["org_id"], "price_id": "price_pro"}}}}
     res = await _post(client, early)
     assert res.status_code == 500, res.text
     assert res.json()["error"] == {"code": "activation_failed", "message": "unknown_subscription"}
@@ -798,6 +811,53 @@ async def test_an_unhandled_event_type_is_a_recorded_no_op(client, db_session, b
     assert res.status_code == 200
     db_session.expire_all()
     assert await db_session.get(StripeEvent, "evt_other") is not None
+
+
+# Live Stripe readiness: the live account is shared with another app (SmartConsent) whose checkout and
+# subscription events reach UAM's endpoint too. An event that carries none of UAM's own metadata (org_id,
+# price_id) and names no subscription UAM holds is not UAM's: a recorded no-op answering 200, never a 500
+# that Stripe would retry for days. UAM's own failures above still answer 500.
+FOREIGN_METADATA = {"lead_id": "lead_1", "plan": "pro_monthly"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [FOREIGN_METADATA, {}, None])
+async def test_a_foreign_checkout_is_a_recorded_no_op(client, db_session, admin, billing_settings, metadata):
+    event = _checkout_event("evt_foreign_chk", admin["org_id"], metadata=metadata)
+    res = await _post(client, event)
+    assert res.status_code == 200, res.text
+    db_session.expire_all()
+    assert await db_session.get(StripeEvent, "evt_foreign_chk") is not None
+    assert await _devgenie_subs(db_session, admin["org_id"]) == []
+    assert billing_settings.calls == []  # not even a Stripe read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["customer.subscription.updated", "customer.subscription.deleted"])
+# SmartConsent stamps {lead_id, plan} on its checkout and nothing on its subscription (no subscription_data),
+# so its real subscription events carry empty metadata.
+@pytest.mark.parametrize("metadata", [{}, FOREIGN_METADATA])
+async def test_a_foreign_subscription_event_is_a_recorded_no_op(client, db_session, admin, billing_settings, event_type, metadata):
+    body = {"id": "sub_foreign", "status": "active", "metadata": metadata,
+            "items": {"data": [{"price": {"id": "price_smartconsent"}}]}}
+    res = await _post(client, {"id": "evt_foreign_sub", "type": event_type, "data": {"object": body}})
+    assert res.status_code == 200, res.text
+    db_session.expire_all()
+    assert await db_session.get(StripeEvent, "evt_foreign_sub") is not None
+    assert billing_settings.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_uam_holds_is_never_foreign_even_without_metadata(client, db_session, admin, billing_settings):
+    billing_settings.seed("sub_evt_held")
+    assert (await _post(client, _checkout_event("evt_held", admin["org_id"]))).status_code == 200
+    billing_settings.seed("sub_evt_held", status="canceled")
+    body = {"id": "sub_evt_held", "status": "canceled"}  # no metadata in the body: the held row decides
+    res = await _post(client, {"id": "evt_held_del", "type": "customer.subscription.deleted", "data": {"object": body}})
+    assert res.status_code == 200, res.text
+    db_session.expire_all()
+    [sub] = await _devgenie_subs(db_session, admin["org_id"])
+    assert sub.status == "cancelled"
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1173,7 +1233,9 @@ async def test_bug08_f3_a_later_event_for_the_replaced_subscription_is_unknown(c
     gw.seed("sub_evt_f3rep", status="active", period_end=FUTURE)
     assert (await _post(client, _checkout_event("evt_f3rep", admin["org_id"]))).status_code == 200
     gw.seed("sub_old", status="active")
-    res = await _post(client, _updated_event("evt_f3_old", "sub_old", status="active"))
+    # The replaced subscription is still UAM's: it carries the metadata UAM stamped at its checkout.
+    res = await _post(client, _updated_event("evt_f3_old", "sub_old", status="active",
+                                             metadata={"org_id": admin["org_id"], "price_id": "price_pro"}))
     assert res.status_code == 500 and res.json()["error"]["message"] == "unknown_subscription"
 
 

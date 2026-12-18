@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 
@@ -27,6 +28,8 @@ UAM_STATUS = {
     "incomplete_expired": "cancelled",
 }
 LOCAL_LIVE_STATUSES = ("trialing", "active", "past_due")
+HANDLED_EVENT_TYPES = ("checkout.session.completed", "customer.subscription.updated", "customer.subscription.deleted")
+logger = logging.getLogger(__name__)
 
 
 def _at(obj, key):
@@ -197,7 +200,10 @@ class BillingService:
 
         data_object = event.get("data", {}).get("object", {})
 
-        if event_type == "checkout.session.completed":
+        if event_type in HANDLED_EVENT_TYPES and await self._foreign(event_type, data_object):
+            # The live Stripe account is shared with other apps; their events are acknowledged, never retried.
+            logger.info("stripe event not UAM's, ignored: event_id=%s type=%s", event_id, event_type)
+        elif event_type == "checkout.session.completed":
             await self._activate(data_object)
         elif event_type == "customer.subscription.updated":
             await self._update(data_object)
@@ -210,6 +216,20 @@ class BillingService:
         except IntegrityError:
             # A concurrent delivery of the same event applied it first; drop ours.
             await self.session.rollback()
+
+    async def _foreign(self, event_type: str, data_object: dict) -> bool:
+        """Not UAM's: none of the metadata UAM stamps on its checkouts and subscriptions, and (for a subscription
+        event) no row UAM holds for it. UAM's own event that cannot be applied still fails loud."""
+        metadata = data_object.get("metadata") or {}
+        if metadata.get("org_id") or metadata.get("price_id"):
+            return False
+        if event_type == "checkout.session.completed":
+            return True
+        stripe_subscription_id = data_object.get("id")
+        held = stripe_subscription_id and (await self.session.execute(
+            select(Subscription.id).where(Subscription.stripe_subscription_id == stripe_subscription_id)
+        )).first()
+        return not held
 
     def _retrieve(self, stripe_subscription_id: str, org_id) -> dict:
         try:

@@ -17,7 +17,7 @@ from app.services.email_service import EmailService
 from app.services.audit_service import AuditService
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
-from app.utils.validation import slugify
+from app.services.org_service import available_slug
 
 
 class AuthService:
@@ -178,10 +178,14 @@ class AuthService:
         await self._verify_otp(normalized, otp, "password_reset")
         result = await self.session.execute(select(User).where(User.normalized_email == normalized))
         user = result.scalar_one_or_none()
-        if not user or not user.credential:
+        if not user:
             raise ValidationError("User not found", code="user_not_found")
-        user.credential.password_hash = hash_password(new_password)
-        user.credential.password_changed_at = utcnow()
+        password_hash = hash_password(new_password)
+        if user.credential:
+            user.credential.password_hash = password_hash
+            user.credential.password_changed_at = utcnow()
+        else:  # an Entra-only account: the emailed code proves the address, as for any reset, so set a first password
+            user.credential = Credential(user_id=user.id, password_hash=password_hash)
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_reset", user_id=str(user.id))
         await self.session.commit()
@@ -293,8 +297,7 @@ class AuthService:
 
     async def _create_default_org(self, user: User, org_name: str | None) -> Organization:
         name = org_name or f"{user.display_name or user.email}'s Org"
-        slug = slugify(name)
-        org = Organization(name=name, slug=slug)
+        org = Organization(name=name, slug=await available_slug(self.session, name))
         self.session.add(org)
         await self.session.flush()
         return org

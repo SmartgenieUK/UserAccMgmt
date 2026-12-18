@@ -32,6 +32,11 @@ class StripeGateway:
             allow_promotion_codes=True,
             # Cards only, so a checkout completes paid or unpaid at once: no delayed-payment events (BUG-08).
             payment_method_types=["card"],
+            # Live prices are tax-exclusive: Stripe Tax adds VAT on top, worked out from the buyer's billing
+            # address, which is saved to the existing customer UAM always passes.
+            automatic_tax={"enabled": True},
+            billing_address_collection="required",
+            customer_update={"address": "auto"},
         )
         return session.url
 

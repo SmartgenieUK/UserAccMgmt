@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,11 @@ from app.core.config import Settings
 from tests.test_billing import _checkout_event, _post, admin, billing_settings  # noqa: F401
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "stripe_subscription_updated_2026-03-25.json").read_text())
-PERIOD_END = datetime.fromtimestamp(FIXTURE["data"]["object"]["items"]["data"][0]["current_period_end"], tz=timezone.utc)
+# The fixture's own period end (2026-11-21) has passed; a past period does not entitle, so these tests would fail
+# as time goes by. Keep its shape, but move the period end (and the pending cancel) to 30 days from now.
+PERIOD_END = datetime.fromtimestamp(int(time.time()) + 30 * 86400, tz=timezone.utc)
+FIXTURE["data"]["object"]["items"]["data"][0]["current_period_end"] = int(PERIOD_END.timestamp())
+FIXTURE["data"]["object"]["cancel_at"] = int(PERIOD_END.timestamp())
 
 
 def _updated(event_id, sub_id, **fields):
