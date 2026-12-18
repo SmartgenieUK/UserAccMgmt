@@ -83,11 +83,19 @@ class Settings(BaseSettings):
     # Unset = the lookup route answers 404 to everyone. Key Vault -> env var; never logged or echoed.
     DEVGENIE_SERVICE_SECRET: str | None = None
 
+    REMOVAL_GRAPH_TENANT_ID: str | None = None
+    REMOVAL_GRAPH_CLIENT_ID: str | None = None
+    REMOVAL_GRAPH_CLIENT_SECRET: str | None = None
+    REMOVAL_GRAPH_IDENTITY_ISSUER: str | None = None
+    REMOVAL_PRODUCT_PROOF_KEYS: dict[str, str] = {}
+
     STRIPE_API_KEY: str = ""
     STRIPE_WEBHOOK_SECRET: str = ""
     # `| str` lets the documented priceId=product:tier env form reach _parse_price_map: pydantic-settings 2.3.4
     # JSON-decodes a plain dict field first and start-up fails on it (BRIEF-029). The validator returns a dict.
     STRIPE_PRICE_MAP: dict[str, str] | str = {}
+    # Empty disables tester redemption. This price is never a paid checkout option.
+    STRIPE_TESTER_PRICE_ID: str = ""
     STRIPE_CHECKOUT_SUCCESS_URL: str = ""
     STRIPE_CHECKOUT_CANCEL_URL: str = ""
     STRIPE_PORTAL_RETURN_URL: str = ""
