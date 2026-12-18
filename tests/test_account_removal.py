@@ -1313,7 +1313,9 @@ async def test_migration_shape(removal_env, monkeypatch, mutation):
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
     from alembic.script import ScriptDirectory
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == [migration.revision]
+    script = ScriptDirectory.from_config(Config("alembic.ini"))
+    # one head, and the removal migration is in its chain (BRIEF-184 tester redemptions, 000010, follow it)
+    assert len(script.get_heads()) == 1 and migration.revision in {r.revision for r in script.walk_revisions()}
     table = model.__table__
     expected = {"id", "product", "state", "created_at", "updated_at", "preview_expires_at", "completed_at",
                 "operator_user_id", *SELECTORS}
