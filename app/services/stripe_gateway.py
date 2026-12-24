@@ -51,7 +51,11 @@ class StripeGateway:
 
     def list_open_checkout_sessions(self, customer_id: str) -> list[dict]:
         listing = stripe.checkout.Session.list(customer=customer_id, status="open", limit=100)
-        return [{"url": s["url"], "metadata": dict(s["metadata"] or {})} for s in listing.auto_paging_iter()]
+        return [{"id": s["id"], "url": s["url"], "metadata": dict(s["metadata"] or {})} for s in listing.auto_paging_iter()]
+
+    def expire_checkout_session(self, session_id: str) -> None:
+        # A session for another price of the product is closed before a new one opens: one payable session at a time.
+        stripe.checkout.Session.expire(session_id)
 
     # BRIEF-184: read-only eligibility/recovery seam. Pagination is required for both codes and subscriptions.
     def retrieve_tester_subscription(self, subscription_id: str) -> dict:
