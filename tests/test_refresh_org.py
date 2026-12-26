@@ -101,6 +101,7 @@ async def test_a_membership_removed_since_sign_in_is_refused(world, session_fact
         await s.commit()
     r = await _renew(client, renewed.json()["refresh_token"], org_id=ids["second"])
     assert (r.status_code, r.json()["error"]["code"]) == (401, "org_membership_missing")
+    assert _claims(await _renew(client, renewed.json()["refresh_token"]))["org_id"] == ids["first"]  # not signed out
 
 
 async def test_a_used_token_is_refused_with_or_without_a_choice(world):
