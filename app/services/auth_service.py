@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -15,6 +16,7 @@ from app.security.permissions import resolve_scopes
 from app.services.token_service import TokenService
 from app.services.email_service import EmailService
 from app.services.audit_service import AuditService
+from app.services.oauth_service import MAX_VERIFY_ATTEMPTS
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
 from app.services.org_service import available_slug
@@ -267,6 +269,7 @@ class AuthService:
             value.update(extra)
         if self.redis:
             await self.redis.setex(redis_key, self.settings.OTP_EXPIRE_MINUTES * 60, json.dumps(value))
+            await self.redis.delete(f"{redis_key}:attempts")  # a new code gets its own tries
 
     async def _verify_otp(self, key: str, otp: str, purpose: str, return_data: bool = False):
         import json
@@ -276,10 +279,17 @@ class AuthService:
         raw = await self.redis.get(redis_key)
         if not raw:
             raise ValidationError("Invalid or expired code", code="otp_invalid")
+        # Count the try before comparing, so parallel guesses cannot get past the limit.
+        attempts = await self.redis.incr(f"{redis_key}:attempts")
+        if attempts == 1:
+            await self.redis.expire(f"{redis_key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
         data = json.loads(raw)
-        if data.get("otp") != otp:
-            raise ValidationError("Invalid code", code="otp_invalid")
-        await self.redis.delete(redis_key)
+        if attempts > MAX_VERIFY_ATTEMPTS or not hmac.compare_digest(otp.encode(), data["otp"].encode()):
+            if attempts >= MAX_VERIFY_ATTEMPTS:
+                await self.redis.delete(redis_key)
+            raise ValidationError("Invalid or expired code", code="otp_invalid")
+        if not await self.redis.delete(redis_key):  # a concurrent request already used it
+            raise ValidationError("Invalid or expired code", code="otp_invalid")
         if return_data:
             return data
 
