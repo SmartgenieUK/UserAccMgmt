@@ -69,7 +69,7 @@ Body: `email`, `otp`. Resend with `POST /api/v1/resend-verification` (body: `ema
 
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
-| 422 | `otp_invalid` | Wrong code, or the code is used or expired (codes last 10 minutes and work once) | "That code didn't work. Check it, or send a new one." |
+| 422 | `otp_invalid` | Wrong code, or the code is used or expired (codes last 10 minutes, work once, and stop working after 5 wrong tries) | "That code didn't work. Check it, or send a new one." |
 | 422 | `user_not_found` | No account for this email | Same message as `otp_invalid`, so the page does not reveal which emails have accounts |
 
 Resend can answer 429 `rate_limited`: more than 3 resends an hour from one network, or 3 emails an hour to the
@@ -108,7 +108,7 @@ everywhere, and signs in with `/login` and the new password.
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
 | 422 | `password_*` (see section 6) | Password policy; **the code has not been used**, so the person can fix the password and press the button again | The specific rule that failed |
-| 422 | `otp_invalid` | Wrong code, or the code is used or expired (10 minutes, single use) | "That code didn't work. Check it, or ask for a new one." |
+| 422 | `otp_invalid` | Wrong code, or the code is used or expired (10 minutes, single use, stops working after 5 wrong tries) | "That code didn't work. Check it, or ask for a new one." |
 | 422 | `user_not_found` | No account for this email | Same message as `otp_invalid` |
 | 429 | `rate_limited` | Too many attempts | "Too many attempts. Try again later." |
 
@@ -117,6 +117,9 @@ Check the password against section 6 in your form before sending, so people rare
 ## 5. SmartGenie (Entra), Microsoft and Google sign-in
 
 1. `GET /api/v1/oauth/{provider}/authorize` returns `authorization_url` and `state`. Send the person to the URL.
+   People return to the provider's one configured address. An app with its own return address adds `?app=<name>`;
+   an operator first adds that name and exact address to UAM's `OAUTH_APP_REDIRECT_URIS` setting, and registers
+   the address with the provider.
 2. When they come back with `code` and `state`, call `POST /api/v1/oauth/{provider}/callback` with both.
 3. The answer is one of:
    - **200 with tokens**: signed in.
@@ -131,6 +134,8 @@ Check the password against section 6 in your form before sending, so people rare
 | callback | 401 | `identity_link_unverified` | The email belongs to a UAM account that could not be safely linked | "We couldn't link this sign-in. Contact support." |
 | callback | 401 | `otp_unavailable` | The code store is down | "Sign-in is unavailable. Try again shortly." |
 | authorize | 401 | `oauth_redirect_missing` | The deployment has no redirect address for this provider | A configuration fault: report it |
+| callback | 401 | `oauth_redirect_mismatch` | A `redirect_uri` was sent that is not the one this sign-in started with. It is optional: leave it out | An app bug |
+| authorize | 422 | `app_not_allowed` | The `app` name is not in UAM's list | An app bug, or a configuration fault: report it |
 | authorize | 422 | `domain_hint_not_allowed` | `domain_hint` is not accepted for this provider | An app bug |
 | verify | 401 | `otp_invalid` | Wrong, used or expired code; after 5 wrong tries the pending sign-in is closed | "That code didn't work." After 5 tries: "Start sign-in again." |
 | callback or verify | 409 | `org_missing` | The account has no organisation | A UAM fault: report it |
