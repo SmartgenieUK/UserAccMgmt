@@ -27,6 +27,7 @@ from app.schemas.application import ClientCredentialsRequest
 from app.security.dependencies import get_current_user
 from app.security.csrf import validate_csrf_token
 from app.services.auth_service import AuthService
+from app.services.rate_limit_service import client_address
 from app.services.token_service import TokenService
 from app.services.email_service import EmailService
 from app.services.audit_service import AuditService
@@ -100,7 +101,7 @@ async def verify_email(
         audit_service=AuditService(session, settings),
         redis=get_redis(request),
     )
-    await service.verify_email(data.email, data.otp)
+    await service.verify_email(data.email, data.otp, client_address(request))
     return MessageResponse(message="Email verified")
 
 
@@ -120,6 +121,7 @@ async def login(
         token_service=TokenService(session, settings),
         email_service=EmailService(settings),
         audit_service=AuditService(session, settings),
+        redis=get_redis(request),
     )
     access, refresh, expires_in = await service.login(
         email=data.email,
@@ -127,6 +129,7 @@ async def login(
         org_id=data.org_id,
         ip=request.client.host if request.client else None,
         user_agent=request.headers.get("User-Agent"),
+        address=client_address(request),
     )
     return TokenPair(access_token=access, refresh_token=refresh, expires_in=expires_in)
 
@@ -231,7 +234,7 @@ async def password_reset_confirm(
         audit_service=AuditService(session, settings),
         redis=get_redis(request),
     )
-    await service.confirm_password_reset(data.email, data.otp, data.new_password)
+    await service.confirm_password_reset(data.email, data.otp, data.new_password, client_address(request))
     return MessageResponse(message="Password updated")
 
 

@@ -5,8 +5,8 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core.config import get_settings
-from app.db.redis import get_redis
-from app.services.rate_limit_service import RateLimiter
+from app.core.exceptions import RateLimitError, app_error_handler
+from app.services.rate_limit_service import limit_by_address
 
 
 # The Entra token-issuance callout is a Tier-0 sign-in dependency called from Entra's own IPs, not end
@@ -20,7 +20,8 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in _RATE_LIMIT_EXEMPT:
             return await call_next(request)
         settings = get_settings()
-        limiter = RateLimiter(get_redis(request))
-        ip = request.client.host if request.client else "unknown"
-        await limiter.hit(f"global:{ip}", settings.RATE_LIMIT_GLOBAL_PER_MINUTE, 60)
+        try:
+            await limit_by_address(request, "global", settings.RATE_LIMIT_GLOBAL_PER_MINUTE, 60)
+        except RateLimitError as exc:  # raised outside the app's own error handling, so answer here
+            return app_error_handler(request, exc)
         return await call_next(request)

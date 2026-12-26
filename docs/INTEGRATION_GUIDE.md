@@ -83,7 +83,7 @@ Body: `email`, `password`, optional `org_id`.
 |---|---|---|---|
 | 401 | `invalid_credentials` | Wrong password, **no account for this email, or an account with no UAM password** (made through Entra, Microsoft or Google), or a disabled account. UAM does not say which, on purpose. | "Email or password not recognised. If you usually use SmartGenie, Microsoft or Google sign-in, use that, or set a UAM password with Forgot password." |
 | 401 | `email_not_verified` | Registered but not verified | "Verify your email first" and offer to resend the code |
-| 401 | `account_locked` | 5 wrong passwords: locked for 15 minutes | "Too many attempts. Try again in 15 minutes." |
+| 401 | `account_locked` | 5 wrong passwords for this email from one network, or 50 from any: locked for 15 minutes, for that network or for everyone. An email with no account gets the same answer. Setting a new password with Forgot password unlocks it at once on the network the person reset it from; social sign-in is not locked | "Too many attempts. Try again in 15 minutes, or reset your password on this device." |
 | 401 | `org_membership_missing` | The person is not in the `org_id` given, or it is switched off. Without `org_id`: they have no active organisation | With `org_id`: sign in without it, or with one from `/api/v1/orgs`. Without: "We couldn't sign you in. Contact support." |
 | 429 | `rate_limited` | More than 10 sign-ins a minute from one network | "Too many attempts. Wait a minute." |
 
@@ -170,6 +170,6 @@ row marked *, the refresh token sent is not used up.
 | Emailed codes | 6 digits, 10 minutes, single use |
 | Emails to one address | 3 an hour |
 | Reset requests from one network | 5 an hour |
-| Sign-ins | 10 a minute |
-| Wrong passwords before lock | 5, then locked 15 minutes |
+| Sign-ins from one network | 10 a minute |
+| Wrong passwords before lock | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
 | Sign-in round trip (`state`) | 10 minutes |

@@ -122,14 +122,14 @@ First 10 minutes:
 Check:
 
 1. Email verification status (`is_verified`) for affected accounts.
-2. Lockout fields (`failed_login_attempts`, `lockout_until`) in `credentials`.
+2. Lockout: `account_locked` in the audit events (`locked_for`: `address` is one network only, often a stranger guessing; `everyone` is the whole email), and the Redis keys `password_tries:<email>:*` (5 tries from one address, 50 in all). The lockout columns in `credentials` are not used.
 3. JWT secret mismatch across revisions.
 4. Token expiration/time skew issues.
 
 Mitigation:
 
 1. Roll back revision if regression introduced.
-2. Clear unintended lockouts only after confirmation.
+2. Clear unintended lockouts only after confirmation: the person resets their password from the network that is locked, or an operator deletes those Redis keys. They expire within 15 minutes.
 3. If provider-specific, disable affected OAuth button temporarily in UI/docs.
 
 ### 6.2 PostgreSQL Unavailable

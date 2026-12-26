@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import logging
 import time
 
+from fastapi import Request
 from redis.asyncio import Redis
 
 from app.core.exceptions import RateLimitError
+from app.db.redis import get_redis
+
+logger = logging.getLogger("app.rate_limit")
 
 
 class InMemoryRateLimiter:
@@ -36,3 +41,19 @@ class RateLimiter:
             await self.redis.expire(key, period_seconds)
         if count > limit:
             raise RateLimitError()
+
+
+def client_address(request: Request) -> str:
+    """The caller's address. Azure adds it at the END of X-Forwarded-For and keeps whatever the caller sent before
+    it, so only the last entry can be trusted."""
+    last = ",".join(request.headers.getlist("x-forwarded-for")).rsplit(",", 1)[-1].strip()
+    return last or (request.client.host if request.client else "unknown")
+
+
+async def limit_by_address(request: Request, key_prefix: str, limit: int, period_seconds: int) -> None:
+    address = client_address(request)
+    try:
+        await RateLimiter(get_redis(request)).hit(f"{key_prefix}:{address}", limit, period_seconds)
+    except RateLimitError:
+        logger.warning("rate limited", extra={"limit": key_prefix, "address": address})
+        raise
