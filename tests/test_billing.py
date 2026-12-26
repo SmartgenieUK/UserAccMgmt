@@ -57,6 +57,7 @@ class FakeStripeGateway(StripeGateway):
         self.open_sessions = []
         self.fail_retrieve = False
         self.fail_list = False
+        self.fail_expire = False
 
     def seed(self, sub_id, status="active", price="price_pro", period_end=None, top_period_end=None, cancel=None,
              customer="cus_test123"):
@@ -80,8 +81,16 @@ class FakeStripeGateway(StripeGateway):
 
     def create_checkout_session(self, customer_id: str, price_id: str, success_url: str, cancel_url: str, metadata: dict) -> str:
         self.calls.append(("create_checkout_session", customer_id, price_id, metadata))
-        self.open_sessions.append({"customer": customer_id, "url": "https://checkout.stripe.test/session", "metadata": dict(metadata)})
+        self.open_sessions.append({"id": f"cs_{len(self.calls)}", "customer": customer_id,
+                                   "url": "https://checkout.stripe.test/session", "metadata": dict(metadata)})
         return "https://checkout.stripe.test/session"
+
+    def expire_checkout_session(self, session_id: str) -> None:
+        import stripe
+        self.calls.append(("expire_checkout_session", session_id))
+        if self.fail_expire:
+            raise stripe.error.InvalidRequestError("Only open sessions can be expired", "session")
+        self.open_sessions = [s for s in self.open_sessions if s.get("id") != session_id]
 
     def retrieve_subscription(self, subscription_id: str) -> dict:
         import copy
@@ -106,7 +115,8 @@ class FakeStripeGateway(StripeGateway):
         self.calls.append(("list_open_checkout_sessions", customer_id))
         if self.fail_list:
             raise stripe.error.APIConnectionError("stripe is down")
-        return [{"url": s["url"], "metadata": dict(s["metadata"])} for s in self.open_sessions if s["customer"] == customer_id]
+        return [{"id": s.get("id"), "url": s["url"], "metadata": dict(s["metadata"])}
+                for s in self.open_sessions if s["customer"] == customer_id]
 
     def create_portal_session(self, customer_id: str, return_url: str, cancel_subscription_id: str | None = None) -> str:
         self.calls.append(("create_portal_session", customer_id, cancel_subscription_id))
@@ -1020,19 +1030,82 @@ async def test_bug08_f2_a_same_id_update_without_a_flag_keeps_the_stored_flag(cl
 
 
 @pytest.mark.asyncio
-async def test_bug08_f1_an_open_session_for_this_product_is_reused(client, db_session, admin, billing_settings):
+async def test_bug08_f1_an_open_session_for_this_price_is_reused(client, db_session, admin, billing_settings):
     gw = billing_settings
     await _set_customer(db_session, admin["org_id"], "cus_test123")
-    gw.open_sessions.append({"customer": "cus_test123", "url": "https://checkout.stripe.test/open-ent",
-                             "metadata": {"org_id": admin["org_id"], "price_id": "price_ent"}})
+    gw.open_sessions.append({"id": "cs_open_pro", "customer": "cus_test123", "url": "https://checkout.stripe.test/open-pro",
+                             "metadata": {"org_id": admin["org_id"], "price_id": "price_pro"}})
     res = await client.post(_checkout_url(admin), headers=admin["headers"], json={"price_id": "price_pro"})
     assert res.status_code == 200, res.text
-    assert res.json() == {"url": "https://checkout.stripe.test/open-ent"}
+    assert res.json() == {"url": "https://checkout.stripe.test/open-pro"}
     assert _created(gw) == []
+    assert not [c for c in gw.calls if c[0] == "expire_checkout_session"]
     db_session.expire_all()
     reused = (await db_session.execute(select(AuditEvent).where(
         AuditEvent.org_id == uuid.UUID(admin["org_id"]), AuditEvent.action == "billing_checkout_reused"))).scalars().all()
     assert len(reused) == 1
+
+
+def _add_prices(prices):
+    """Extra price-map entries for one test; the billing_settings override rebuilds the map on every request."""
+    base = app.dependency_overrides[get_settings]
+    def with_prices():
+        s = base()
+        s.STRIPE_PRICE_MAP = {**s.STRIPE_PRICE_MAP, **prices}
+        return s
+    app.dependency_overrides[get_settings] = with_prices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_price,wanted", [("price_pro", "price_pro_yearly"), ("price_pro", "price_ent"), ("price_ent", "price_pro")])
+async def test_an_open_session_for_another_price_is_expired_and_a_new_one_created(client, db_session, admin, billing_settings, open_price, wanted):
+    """A buyer who opened Pro Monthly, backed out, then chose Pro Yearly (or another tier) gets the price they chose."""
+    gw = billing_settings
+    _add_prices({"price_pro_yearly": "devgenie:pro"})
+    await _set_customer(db_session, admin["org_id"], "cus_test123")
+    gw.open_sessions.append({"id": "cs_old", "customer": "cus_test123", "url": "https://checkout.stripe.test/old",
+                             "metadata": {"org_id": admin["org_id"], "price_id": open_price}})
+    res = await client.post(_checkout_url(admin), headers=admin["headers"], json={"price_id": wanted})
+    assert res.status_code == 200, res.text
+    assert res.json() == {"url": "https://checkout.stripe.test/session"}
+    assert [c[2] for c in _created(gw)] == [wanted]
+    order = [c[0] for c in gw.calls if c[0] in ("expire_checkout_session", "create_checkout_session")]
+    assert order == ["expire_checkout_session", "create_checkout_session"]
+    assert ("expire_checkout_session", "cs_old") in gw.calls
+    assert [s["metadata"]["price_id"] for s in gw.open_sessions] == [wanted]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_expiry_of_another_price_session_is_502_and_creates_nothing(client, db_session, admin, billing_settings):
+    gw = billing_settings
+    gw.fail_expire = True
+    await _set_customer(db_session, admin["org_id"], "cus_test123")
+    gw.open_sessions.append({"id": "cs_old", "customer": "cus_test123", "url": "https://checkout.stripe.test/old",
+                             "metadata": {"org_id": admin["org_id"], "price_id": "price_ent"}})
+    res = await client.post(_checkout_url(admin), headers=admin["headers"], json={"price_id": "price_pro"})
+    assert res.status_code == 502, res.text
+    assert res.json()["error"]["code"] == "stripe_unavailable"
+    assert _created(gw) == []
+
+
+@pytest.mark.asyncio
+async def test_an_open_session_for_another_product_is_left_alone(client, db_session, admin, billing_settings):
+    gw = billing_settings
+    _add_prices({"price_cg": "cloudgenie:pro"})
+    await _set_customer(db_session, admin["org_id"], "cus_test123")
+    gw.open_sessions.append({"id": "cs_cg", "customer": "cus_test123", "url": "https://checkout.stripe.test/cg",
+                             "metadata": {"org_id": admin["org_id"], "price_id": "price_cg"}})
+    res = await client.post(_checkout_url(admin), headers=admin["headers"], json={"price_id": "price_pro"})
+    assert res.status_code == 200, res.text
+    assert len(_created(gw)) == 1
+    assert not [c for c in gw.calls if c[0] == "expire_checkout_session"]
+
+
+def test_the_real_gateway_expires_a_checkout_session(monkeypatch):
+    seen = []
+    monkeypatch.setattr(_stripe.checkout.Session, "expire", lambda sid: seen.append(sid))
+    StripeGateway(get_settings()).expire_checkout_session("cs_1")
+    assert seen == ["cs_1"]
 
 
 @pytest.mark.asyncio
@@ -1110,7 +1183,7 @@ def test_bug08_f1_the_real_gateway_lists_every_page_of_subscriptions_and_open_se
     assert hasattr(gw, "list_subscriptions") and hasattr(gw, "list_open_checkout_sessions")
     assert [s["id"] for s in gw.list_subscriptions("cus_1")] == ["sub_1", "sub_2"]
     assert sub_seen["customer"] == "cus_1" and sub_seen["status"] == "all"
-    assert gw.list_open_checkout_sessions("cus_1") == [{"url": "https://checkout.stripe.test/2", "metadata": {"price_id": "price_pro"}}]
+    assert gw.list_open_checkout_sessions("cus_1") == [{"id": "cs_2", "url": "https://checkout.stripe.test/2", "metadata": {"price_id": "price_pro"}}]
     assert ses_seen["customer"] == "cus_1" and ses_seen["status"] == "open"
 
 

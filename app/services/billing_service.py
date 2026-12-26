@@ -89,7 +89,8 @@ class BillingService:
             raise ValidationError("Unknown price id", code="unknown_price")
         product = self._product_of(price_id)
 
-        # BUG-08: one live subscription per org and product. Lock, refuse a live one, reuse an open session.
+        # BUG-08: one live subscription per org and product. Lock, refuse a live one, reuse an open session for
+        # the same price; an open session for another price of this product is expired, so one stays open.
         org, local = await self._lock(org.id, product)
         if product == "devgenie" and (await self.session.execute(
             select(TesterRedemption.id).where(TesterRedemption.org_id == org.id, TesterRedemption.state.in_(("reserved", "pending")))
@@ -107,8 +108,9 @@ class BillingService:
             for sub in subscriptions:
                 if _at(sub, "status") in LIVE_STRIPE_STATUSES and self._product_item(sub, product)[0] is not None:
                     raise ConflictError("A live subscription exists", code="subscription_exists")
-            for open_session in sessions:
-                if self._product_of(_at(_at(open_session, "metadata"), "price_id")) == product:
+            same_product = [s for s in sessions if self._product_of(_at(_at(s, "metadata"), "price_id")) == product]
+            for open_session in same_product:
+                if _at(_at(open_session, "metadata"), "price_id") == price_id:
                     await self.audit_service.log_event(
                         action="billing_checkout_reused",
                         user_id=actor_user_id,
@@ -116,6 +118,11 @@ class BillingService:
                         metadata={"price_id": price_id},
                     )
                     return open_session["url"]
+            try:
+                for open_session in same_product:
+                    self.gateway.expire_checkout_session(open_session["id"])
+            except stripe.error.StripeError:
+                raise AppError("Stripe is unavailable", status_code=502, code="stripe_unavailable")
 
         customer_id = await self.ensure_customer(org, actor_email)
         metadata = {"org_id": str(org.id), "price_id": price_id}
