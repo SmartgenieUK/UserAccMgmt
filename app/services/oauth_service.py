@@ -108,8 +108,11 @@ class OAuthService:
     async def callback(self, provider_name: str, code: str, state: str, redirect_uri: str | None):
         provider = self.registry.get_oauth_provider(provider_name)
         state_data = await self.state_store.consume(state)
-        redirect = redirect_uri or state_data.redirect_uri
-        token_data = await provider.exchange_code(code=code, redirect_uri=redirect, code_verifier=state_data.code_verifier)
+        if redirect_uri is not None and redirect_uri != state_data.redirect_uri:
+            raise AuthError("Redirect URI does not match this sign-in", code="oauth_redirect_mismatch")
+        token_data = await provider.exchange_code(
+            code=code, redirect_uri=state_data.redirect_uri, code_verifier=state_data.code_verifier
+        )
         user_info: OAuthUserInfo = await provider.fetch_user_info(token_data)
 
         if not user_info.email:

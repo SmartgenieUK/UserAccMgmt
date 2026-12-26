@@ -117,6 +117,9 @@ Check the password against section 6 in your form before sending, so people rare
 ## 5. SmartGenie (Entra), Microsoft and Google sign-in
 
 1. `GET /api/v1/oauth/{provider}/authorize` returns `authorization_url` and `state`. Send the person to the URL.
+   People return to the provider's one configured address. An app with its own return address adds `?app=<name>`;
+   an operator first adds that name and exact address to UAM's `OAUTH_APP_REDIRECT_URIS` setting, and registers
+   the address with the provider.
 2. When they come back with `code` and `state`, call `POST /api/v1/oauth/{provider}/callback` with both.
 3. The answer is one of:
    - **200 with tokens**: signed in.
@@ -131,6 +134,8 @@ Check the password against section 6 in your form before sending, so people rare
 | callback | 401 | `identity_link_unverified` | The email belongs to a UAM account that could not be safely linked | "We couldn't link this sign-in. Contact support." |
 | callback | 401 | `otp_unavailable` | The code store is down | "Sign-in is unavailable. Try again shortly." |
 | authorize | 401 | `oauth_redirect_missing` | The deployment has no redirect address for this provider | A configuration fault: report it |
+| callback | 401 | `oauth_redirect_mismatch` | A `redirect_uri` was sent that is not the one this sign-in started with. It is optional: leave it out | An app bug |
+| authorize | 422 | `app_not_allowed` | The `app` name is not in UAM's list | An app bug, or a configuration fault: report it |
 | authorize | 422 | `domain_hint_not_allowed` | `domain_hint` is not accepted for this provider | An app bug |
 | verify | 401 | `otp_invalid` | Wrong, used or expired code; after 5 wrong tries the pending sign-in is closed | "That code didn't work." After 5 tries: "Start sign-in again." |
 | callback or verify | 409 | `org_missing` | The account has no organisation | A UAM fault: report it |

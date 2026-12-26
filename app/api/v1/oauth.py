@@ -28,6 +28,7 @@ async def oauth_authorize(
     provider: str,
     request: Request,
     domain_hint: str | None = Query(default=None),
+    app: str | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
     settings=Depends(get_settings),
     registry=Depends(get_registry),
@@ -47,7 +48,10 @@ async def oauth_authorize(
     )
     if domain_hint is not None and domain_hint not in ALLOWED_DOMAIN_HINTS:
         raise ValidationError("domain_hint not allowed", code="domain_hint_not_allowed")
-    url, state = await service.authorization_url(provider, None, ALLOWED_DOMAIN_HINTS.get(domain_hint))
+    if app is not None and app not in settings.OAUTH_APP_REDIRECT_URIS:
+        raise ValidationError("app not allowed", code="app_not_allowed")
+    redirect_uri = settings.OAUTH_APP_REDIRECT_URIS.get(app)  # None = the provider's own default
+    url, state = await service.authorization_url(provider, redirect_uri, ALLOWED_DOMAIN_HINTS.get(domain_hint))
     return OAuthAuthorizeResponse(authorization_url=url, state=state)
 
 
