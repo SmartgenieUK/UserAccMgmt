@@ -119,7 +119,8 @@ class AuthService:
         if credential.lockout_until and credential.lockout_until > utcnow():
             raise AuthError("Account locked. Try later.", code="account_locked")
 
-        if not verify_password(password, credential.password_hash):
+        # A disabled person gets the wrong-password answer, so the reply never says the account is disabled.
+        if not verify_password(password, credential.password_hash) or not user.is_active:
             await self._record_failed_login(credential)
             await self.audit_service.log_event(action="login_failed", user_id=str(user.id))
             raise AuthError("Invalid credentials", code="invalid_credentials")
@@ -147,6 +148,8 @@ class AuthService:
         refresh_obj = await self.token_service.verify_refresh_token(new_refresh)
 
         user = await self.session.get(User, refresh_obj.user_id)
+        if not user.is_active:
+            raise AuthError("Invalid refresh token", code="refresh_invalid")
         # Not a member: this raises before the commit, so the rotation rolls back and the caller's token still works.
         membership = await self._resolve_membership(user.id, org_id)
         scopes = resolve_scopes(membership.role)
@@ -236,18 +239,20 @@ class AuthService:
         await self.session.commit()
 
     async def _resolve_membership(self, user_id: str, org_id: str | None) -> Membership:
+        # A switched-off organization counts as no membership.
+        memberships = (
+            select(Membership)
+            .join(Organization, Organization.id == Membership.org_id)
+            .where(Membership.user_id == user_id, Organization.is_active.is_(True))
+        )
         if org_id:
-            result = await self.session.execute(
-                select(Membership).where(Membership.user_id == user_id, Membership.org_id == org_id)
-            )
+            result = await self.session.execute(memberships.where(Membership.org_id == org_id))
             membership = result.scalar_one_or_none()
             if not membership:
                 raise AuthError("No membership for organization", code="org_membership_missing")
             return membership
         # Default org for a multi-org user: the earliest membership (plan D2, 2026-09-14).
-        result = await self.session.execute(
-            select(Membership).where(Membership.user_id == user_id).order_by(Membership.created_at, Membership.id)
-        )
+        result = await self.session.execute(memberships.order_by(Membership.created_at, Membership.id))
         membership = result.scalars().first()
         if not membership:
             raise AuthError("No organization membership", code="org_membership_missing")

@@ -222,6 +222,10 @@ class OAuthService:
             display_name=display_name,
             email_verified=email_verified,
         )
+        # A disabled person: the same answer as a sign-in that cannot be linked, so it does not say "disabled".
+        # Nothing is committed, so a new provider link is dropped too.
+        if not user.is_active:
+            raise AuthError("Email not verified", code="identity_link_unverified")
 
         # Prefill is a suggestion only. It never completes Welcome or overwrites a saved choice.
         if not user.profile_completed:
@@ -258,11 +262,7 @@ class OAuthService:
         return access_token, refresh_token, expires_in
 
     async def _get_primary_membership(self, user: User) -> Membership:
-        # Earliest membership is the default org (plan D2, 2026-09-14).
-        result = await self.session.execute(
-            select(Membership).where(Membership.user_id == user.id).order_by(Membership.created_at, Membership.id)
-        )
-        membership = result.scalars().first()
+        membership = await IdentityLinkService(self.session).primary_membership(user)
         if not membership:
             raise ConflictError("User has no organization", code="org_missing")
         return membership

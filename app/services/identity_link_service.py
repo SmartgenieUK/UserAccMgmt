@@ -102,8 +102,11 @@ class IdentityLinkService:
         await self.session.flush()
 
     async def primary_membership(self, user: User) -> Membership | None:
-        # Earliest membership is the default org (plan D2, 2026-09-14).
+        # Earliest membership of an active org is the default (plan D2, 2026-09-14).
         result = await self.session.execute(
-            select(Membership).where(Membership.user_id == user.id).order_by(Membership.created_at, Membership.id)
+            select(Membership)
+            .join(Organization, Organization.id == Membership.org_id)
+            .where(Membership.user_id == user.id, Organization.is_active.is_(True))
+            .order_by(Membership.created_at, Membership.id)
         )
         return result.scalars().first()
