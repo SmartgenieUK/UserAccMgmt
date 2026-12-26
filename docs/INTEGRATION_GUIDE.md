@@ -69,7 +69,7 @@ Body: `email`, `otp`. Resend with `POST /api/v1/resend-verification` (body: `ema
 
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
-| 422 | `otp_invalid` | Wrong code, or the code is used or expired (codes last 10 minutes and work once) | "That code didn't work. Check it, or send a new one." |
+| 422 | `otp_invalid` | Wrong code, or the code is used or expired (codes last 10 minutes, work once, and stop working after 5 wrong tries) | "That code didn't work. Check it, or send a new one." |
 | 422 | `user_not_found` | No account for this email | Same message as `otp_invalid`, so the page does not reveal which emails have accounts |
 
 Resend can answer 429 `rate_limited`: more than 3 resends an hour from one network, or 3 emails an hour to the
@@ -108,7 +108,7 @@ everywhere, and signs in with `/login` and the new password.
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
 | 422 | `password_*` (see section 6) | Password policy; **the code has not been used**, so the person can fix the password and press the button again | The specific rule that failed |
-| 422 | `otp_invalid` | Wrong code, or the code is used or expired (10 minutes, single use) | "That code didn't work. Check it, or ask for a new one." |
+| 422 | `otp_invalid` | Wrong code, or the code is used or expired (10 minutes, single use, stops working after 5 wrong tries) | "That code didn't work. Check it, or ask for a new one." |
 | 422 | `user_not_found` | No account for this email | Same message as `otp_invalid` |
 | 429 | `rate_limited` | Too many attempts | "Too many attempts. Try again later." |
 
