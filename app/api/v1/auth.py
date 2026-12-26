@@ -162,6 +162,7 @@ async def refresh(
     )
     access, new_refresh, expires_in = await service.refresh(
         refresh_token,
+        org_id=data.org_id,
         ip=request.client.host if request.client else None,
         user_agent=request.headers.get("User-Agent"),
     )

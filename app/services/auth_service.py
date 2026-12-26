@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import uuid
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -141,12 +142,13 @@ class AuthService:
 
         return access_token, refresh_token, expires_in
 
-    async def refresh(self, refresh_token: str, ip: str | None, user_agent: str | None):
+    async def refresh(self, refresh_token: str, org_id: uuid.UUID | None, ip: str | None, user_agent: str | None):
         new_refresh = await self.token_service.rotate_refresh_token(refresh_token, ip, user_agent)
         refresh_obj = await self.token_service.verify_refresh_token(new_refresh)
 
         user = await self.session.get(User, refresh_obj.user_id)
-        membership = await self._resolve_membership(user.id, None)
+        # Not a member: this raises before the commit, so the rotation rolls back and the caller's token still works.
+        membership = await self._resolve_membership(user.id, org_id)
         scopes = resolve_scopes(membership.role)
         access_token, expires_in = await self.token_service.create_access_token(
             user_id=str(user.id),

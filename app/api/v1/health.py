@@ -156,8 +156,8 @@ async def api_help(settings=Depends(get_settings)):
                 {
                     "method": "POST",
                     "path": f"{base}/refresh",
-                    "description": "Refresh access token",
-                    "body": {"refresh_token": "string"},
+                    "description": "Refresh access token, optionally into another of the user's organizations",
+                    "body": {"refresh_token": "string", "org_id": "uuid|null"},
                     "response": {"access_token": "string", "refresh_token": "string", "expires_in": "int"},
                 },
                 {
