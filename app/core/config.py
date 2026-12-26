@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     ENTRA_REDIRECT_URI: str | None = None  # where Entra External ID returns the browser after sign-in
     OAUTH_PROVIDERS_ENABLED: list[str] = ["google", "microsoft"]
     OAUTH_STATE_TTL_SECONDS: int = 600
+    # App name -> the exact address that app's sign-ins return to, as JSON. Only this list decides it: an address in
+    # a request, or in the applications table (any org admin can edit that), is never used.
+    OAUTH_APP_REDIRECT_URIS: dict[str, str] = {}
 
     # Entra custom-claims-provider (W3). ENTRA_ISSUER selects the tenant type as config, not code:
     # workforce = https://login.microsoftonline.com/{tenant}/v2.0, external = https://<dom>.ciamlogin.com/{tenant}/v2.0.
