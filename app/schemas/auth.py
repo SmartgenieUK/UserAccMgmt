@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import uuid
+
 from pydantic import EmailStr, Field
 from app.schemas.common import APIModel
 
@@ -19,6 +21,7 @@ class LoginRequest(APIModel):
 
 class RefreshRequest(APIModel):
     refresh_token: str | None = None
+    org_id: uuid.UUID | None = None  # renew into this workspace; absent = the earliest membership
 
 
 class LogoutRequest(APIModel):

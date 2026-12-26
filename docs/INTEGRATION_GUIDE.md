@@ -151,10 +151,17 @@ The codes are `password_too_short`, `password_too_long`, `password_upper_require
 The access token lasts 15 minutes; the refresh token lasts 7 days. Renew with `POST /api/v1/refresh`
 (body: `refresh_token`; a browser app can instead send the refresh cookie with its CSRF header).
 
+To renew into a particular organisation, add its `org_id` to the body. The new access token carries that
+organisation and the person's role there. Without `org_id`, the token is for the organisation they joined
+first, so send it on every renewal, not only when switching. If a renewal with `org_id` is refused with a
+row marked *, the refresh token sent is not used up.
+
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
 | 401 | `refresh_invalid` | Not a valid refresh token | Sign the person in again |
 | 401 | `refresh_expired` | Expired, or revoked (for example by a password reset) | Sign the person in again |
+| 401 | `org_membership_missing` * | The person is not a member of that `org_id` | Stay in the current organisation; "You don't have access to that workspace." |
+| 422 | none (`detail` list) * | `org_id` is not a valid id | An app fault: fix the request |
 
 ## 8. Limits at a glance
 
