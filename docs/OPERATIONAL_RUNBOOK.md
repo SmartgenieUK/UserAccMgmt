@@ -206,56 +206,75 @@ docker compose exec -T db psql -U authuser -d authdb -c "SELECT email,is_verifie
 
 ### 7.1a Change a Person's Address by Hand
 
-For someone who can no longer use the mailbox we have on record, or is about to lose it. Whoever holds that mailbox can
-sign in to the account, so do this the same day. It is a change to someone's key: two people should agree on steps 1 and 2.
+For someone who can no longer use the mailbox we have on record, or is about to lose it. This hands over the key to an
+account, so two people agree on it, and it gets a ticket. **An email we receive proves nothing:** sender addresses can be
+faked. So can a name, a story, a screenshot or an invoice.
 
-1. **Be sure it is them.** Best: they write from the address on record. If that mailbox is already gone, they must still be
-   able to sign in another way (Google, or an app still signed in) and show you something from inside the account that was
-   never emailed. A name, a story or an invoice is not proof: whoever has the old mailbox has the invoices too. If you
-   cannot be sure, refuse, and switch the account off instead.
-2. **Be sure the new address is theirs.** They write from it, or answer a mail sent to it.
-3. Take note of the account id. Work in one database transaction, with the old and new address in lower case:
+1. **Prove both addresses.** Send a fresh random word to the address on record and another to the new address, in new
+   mails, not replies. They must give you back both.
+   - If the old mailbox is already gone: agree a time, and have them sign in with Google at that moment. Then look for it:
+     `SELECT created_at, action, metadata FROM audit_events WHERE user_id = :'id' ORDER BY created_at DESC LIMIT 5;`
+     It counts only if it says `"via": "google"` and the Google link is older than the problem. A sign-in by emailed code
+     proves only that someone has the old mailbox.
+   - If neither works, refuse, and offer to switch the account off.
+2. **Tell the old address** what will change and how to object. If it still works, wait a day.
+3. If the account is switched off (`is_active` false), stop and find out why first.
+4. Look, in a database session that you keep open. Both addresses in lower case:
 
 ```sql
 BEGIN;
 SELECT id, email, is_active FROM users WHERE normalized_email IN (:'old', :'new') FOR UPDATE;
-SELECT provider, email FROM external_identities WHERE user_id = :'id';
+SELECT id, provider, email, created_at FROM external_identities WHERE user_id = :'id';
 ```
 
-   Go on only if the old address has exactly the account id you noted. If the new address already has an account, type
-   `ROLLBACK;` and see "The new address is taken" below.
+   Only the account you expect may come back. If the new address has an account too, type `ROLLBACK;` and see below.
+
+5. Change the address. **Stop and read the answer:** if it is not `UPDATE 1`, type `ROLLBACK;`.
 
 ```sql
 UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, updated_at = now()
- WHERE id = :'id' AND normalized_email = :'old';                       -- must say UPDATE 1
-DELETE FROM credentials WHERE user_id = :'id';                         -- the old mailbox may have set it
-UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';    -- ends every sign-in
-INSERT INTO audit_events (id, user_id, action, metadata)
-VALUES (gen_random_uuid(), :'id', 'email_changed', '{"by": "operator"}');
-COMMIT;
+ WHERE id = :'id' AND normalized_email = :'old' AND is_active;
 ```
 
-4. **Wait 10 minutes, then run the `refresh_tokens` line again**, on its own. A sign-in that was half-way can finish in the
-   first five minutes. Codes already sent to the old address need nothing: they no longer lead to this account.
-5. **Other ways in.** A Google link stays if that Google account is still theirs. If the account has an `entra_external`
-   link, whoever holds the old mailbox can still reset that password: change the address in Entra as well, or delete the
-   link here (`DELETE FROM external_identities WHERE user_id = :'id' AND provider = 'entra_external'`).
-6. If they pay, change the address on their Stripe customer, so that receipts follow them.
-7. Tell them it is done, at the new address: sign in with a code there. A password, if they want one, comes from
-   "forgot password". Access already open lasts up to an hour.
+6. Close every other way in. A work Google or Microsoft account usually goes with the mailbox, so every link goes, except
+   one they proved in step 1 (its `id` is `:kept`; if there is none, use any made-up id):
 
-**The new address is taken.** Usually it is a second, free account they opened by mistake. Never join two accounts by hand.
-If they confirm that account is theirs, and it has no paid plan, no other members and nothing in it they want, free its
-address first, then start again at step 3:
+```sql
+DELETE FROM external_identities WHERE user_id = :'id' AND id <> :'kept';
+DELETE FROM credentials WHERE user_id = :'id';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
+INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'id', 'email_changed',
+  jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
+```
+
+7. Read it all once more, then type `COMMIT;`.
+8. **After 15 minutes**, check that nothing under way has undone it, and end what may have slipped in:
+
+```sql
+SELECT email FROM users WHERE id = :'id';
+SELECT id, provider, email FROM external_identities WHERE user_id = :'id';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
+```
+
+   If the address or the links are not as you left them, someone else is in the account: switch it off and investigate.
+9. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a
+   code. Access already open can last up to an hour.
+
+**The new address already has an account.** Usually it is a second, free one they opened by mistake. Never join two
+accounts. If they proved the new address in step 1, and that account has no paid plan, no other members and nothing they
+want to keep, free its address first, with the same care (`BEGIN`, read each answer, `COMMIT`), then go back to step 4:
 
 ```sql
 UPDATE users SET email = 'freed-' || id || '@invalid', normalized_email = 'freed-' || id || '@invalid', is_active = false
  WHERE normalized_email = :'new' AND id = :'second_id';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'second_id';
+INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'second_id', 'account_freed',
+  jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
 ```
 
-If it has a Google link, that link must move to the first account, or they will be refused when they use Google:
-`UPDATE external_identities SET user_id = :'id' WHERE user_id = :'second_id'`. In any other case, stop and ask.
+If they use Google with the new address, its link sits on that second account. List the links of the second account, and
+move only the one they proved by signing in: `UPDATE external_identities SET user_id = :'id' WHERE id = :'proved_link';`
+In step 6 it is then the one to keep.
 
 ### 7.2 Backup Strategy (Azure PostgreSQL)
 

@@ -102,6 +102,7 @@ class AccountSignInService:
 
     async def _start(self, request: dict) -> str:
         request_id = secrets.token_urlsafe(32)
+        request["started"] = utcnow().isoformat()
         await self._put("request", request_id, request, REQUEST_SECONDS)
         return f"{self.settings.ACCOUNT_ISSUER}/signin?{urlencode({'request': request_id})}"
 
@@ -199,6 +200,7 @@ class AccountSignInService:
             await mailer.send_sign_in_code_email(request["email"], otp)
         except Exception as exc:  # noqa: BLE001 - whatever the email service raises, the person can only try again
             logger.error("sign-in code not sent: %s", type(exc).__name__)
+            await self.redis.delete(f"account:otp:{request_id}")
             raise SignInError("We could not send the email. Please try again shortly.", status_code=503, code="email_failed")
         await self.audit.log_event(action="account_code_sent", metadata={"email_hash": _hash(email)})
         await self.session.commit()
@@ -285,7 +287,7 @@ class AccountSignInService:
         )
         await self.session.commit()
         code = secrets.token_urlsafe(32)
-        await self._put("return", code, {**request, "user_id": str(user.id), "issued": utcnow().isoformat()}, RETURN_CODE_SECONDS)
+        await self._put("return", code, {**request, "user_id": str(user.id)}, RETURN_CODE_SECONDS)
         return self._return_url(request["return_to"], {"code": code}, request["state"], request.get("client_id"))
 
     async def _membership(self, user: User | None) -> Membership | None:
@@ -356,8 +358,8 @@ class AccountSignInService:
         return user
 
     async def _signed_in_person(self, sent: dict) -> User | None:
-        """Whose return code this is; None if their password was set or changed after it was made, which ends every
-        sign-in. Their row stays locked until we commit, so a reset at the same moment comes wholly before or after."""
+        """Whose return code this is; None if their password was set or changed since the sign-in started, which ends
+        every sign-in. Their row stays locked until we commit, so a reset at the same moment comes wholly before or after."""
         user = await self.tokens.lock_user(uuid.UUID(sent["user_id"]))
         changed = user and await self.session.scalar(select(Credential.password_changed_at).where(Credential.user_id == user.id))
-        return None if changed and changed >= datetime.fromisoformat(sent["issued"]) else user
+        return None if changed and changed >= datetime.fromisoformat(sent["started"]) else user

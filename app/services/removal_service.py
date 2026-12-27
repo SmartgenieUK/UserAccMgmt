@@ -83,7 +83,8 @@ class RemovalService:
             await self.session.execute(text("BEGIN IMMEDIATE"))
 
     async def _rows(self, model, predicate):
-        return list((await self.session.execute(select(model).where(predicate).with_for_update()
+        # The person is locked as TokenService.lock_user does, which also gives the order to keep.
+        return list((await self.session.execute(select(model).where(predicate).with_for_update(key_share=model is User)
                     .execution_options(populate_existing=True))).scalars().all())
 
     async def _operation(self, operation_id):
@@ -118,8 +119,8 @@ class RemovalService:
         return {"product": product, "accounts": accounts}
 
     async def _scope(self, user_id, org_id):
-        orgs = await self._rows(Organization, Organization.id == org_id)
         users = await self._rows(User, User.id == user_id)
+        orgs = await self._rows(Organization, Organization.id == org_id)
         if len(orgs) != 1 or len(users) != 1:
             raise RemovalRefusal("target_changed")
         user, org = users[0], orgs[0]

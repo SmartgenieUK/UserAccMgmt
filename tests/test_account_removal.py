@@ -1769,3 +1769,23 @@ async def test_a_person_with_no_entra_link_can_be_removed(removal_env, link, lef
     async with e.sessions() as session:
         assert await session.get(User, uuid.UUID(e.target["user_id"])) is None
         assert (await session.execute(sa.select(ExternalIdentity))).scalars().all() == []
+
+
+async def test_removal_locks_the_person_before_the_workspace(removal_env, monkeypatch):
+    """The order at TokenService.lock_user: the other way round, a sign-in and a removal can block each other."""
+    from app.services.removal_service import RemovalService
+
+    e, seen = removal_env, []
+    await e.reset()
+    real = RemovalService._rows
+
+    async def rows(self, model, predicate):
+        seen.append(model)
+        return await real(self, model, predicate)
+
+    monkeypatch.setattr(RemovalService, "_rows", rows)
+    operation = _expect(await e.preview(), 201)["operation_id"]
+    seen.clear()
+    _expect(await e.execute(operation), 200)
+    first = [m for m in seen if m in (User, Organization)]
+    assert first and first == [User, Organization] * (len(first) // 2)

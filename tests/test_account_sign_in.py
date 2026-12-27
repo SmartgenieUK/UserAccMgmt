@@ -507,6 +507,97 @@ async def test_a_password_reset_also_ends_a_sign_in_under_way(browser, session_f
     assert await _count(session_factory, RefreshToken) == 0
 
 
+async def test_a_password_reset_ends_a_sign_in_that_has_only_started(browser, session_factory, codes, monkeypatch):
+    """Also one that is finished after the reset: whoever started it may be the person being locked out."""
+    async def reset_mail(self, to, otp):
+        codes.append((to, otp))
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", reset_mail)
+    email = "ada@example.org"
+    await _person(session_factory, email, password=True)
+    url = await _open_from_app(browser)
+    await _type_address(browser, url, email)
+    sign_in_code = codes[-1][1]
+    await browser.post("/api/v1/password-reset/request", json={"email": email})
+    r = await browser.post("/api/v1/password-reset/confirm", json={"email": email, "otp": codes[-1][1], "new_password": "AnotherPass1!"})
+    assert r.status_code == 200, r.text
+    back = _returned(await browser.post("/signin/code", data={"request": _request_id(url), "code": sign_in_code}))
+    assert (await _exchange(browser, back["code"])).json() == {"error": "invalid_grant"}
+    assert (await _signed_in(browser, codes, email))["access_token"]  # one started after it is fine
+
+
+async def test_a_code_that_could_not_be_sent_cannot_be_used(browser, codes, monkeypatch):
+    made = []
+
+    async def broken(self, to, otp):
+        made.append(otp)
+        raise RuntimeError("mail is down")
+
+    monkeypatch.setattr(EmailService, "send_sign_in_code_email", broken)
+    url = await _open_from_app(browser)
+    assert (await _type_address(browser, url, "ada@example.org")).status_code == 503
+    assert (await browser.post("/signin/code", data={"request": _request_id(url), "code": made[0]})).status_code == 400
+
+
+@pytest.mark.parametrize("flow", ["sign in", "reset", "change", "renew", "app refresh", "app code", "portal code", "switch off"])
+async def test_the_person_is_locked_before_their_password_or_sign_ins_change(browser, session_factory, settings, codes, monkeypatch, flow):
+    """The order at TokenService.lock_user. scripts/check_locks.py shows on PostgreSQL what goes wrong without it."""
+    from sqlalchemy import event
+
+    from app.security.jwt import create_access_token
+    from app.services.token_service import TokenService
+
+    async def reset_mail(self, to, otp):
+        codes.append((to, otp))
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", reset_mail)
+    email, api = "ada@example.org", "/api/v1"
+    user_id, org_id = await _person(session_factory, email, password=True)
+    login = {"email": email, "password": "CorrectPass1!"}
+    pair = (await browser.post(f"{api}/login", json=login)).json()
+    app_token = (await _signed_in(browser, codes, email))["refresh_token"]
+    back = _returned(await _by_code(browser, await _open_from_app(browser), email, codes))
+    url, state = await _open_from_portal(browser)
+    portal = _returned(await _by_code(browser, url, email, codes), PORTAL)
+    fresh_code = None
+    if flow == "reset":
+        app.state.redis.store.clear()  # a fourth email this hour would be refused
+        await browser.post(f"{api}/password-reset/request", json={"email": email})
+        fresh_code = codes[-1][1]
+    access, _ = create_access_token(settings, user_id, email, "admin", org_id, [])
+    headers = {"Authorization": f"Bearer {access}"}
+    seen, real = [], TokenService.lock_user
+
+    async def lock_user(self, sent_id):
+        seen.append("lock")
+        return await real(self, sent_id)
+
+    def record(conn, cursor, statement, *rest):
+        if re.match(r"(INSERT INTO|UPDATE|DELETE FROM) (users|credentials|refresh_tokens)\b", statement):
+            seen.append(statement.split("\n")[0][:60])
+
+    monkeypatch.setattr(TokenService, "lock_user", lock_user)
+    engine = session_factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        r = await {
+            "sign in": lambda: browser.post(f"{api}/login", json=login),
+            "reset": lambda: browser.post(f"{api}/password-reset/confirm", json={"email": email, "otp": fresh_code, "new_password": "AnotherPass1!"}),
+            "change": lambda: browser.post(f"{api}/change-password", headers=headers,
+                                           json={"current_password": "CorrectPass1!", "new_password": "AnotherPass1!"}),
+            "renew": lambda: browser.post(f"{api}/refresh", json={"refresh_token": pair["refresh_token"]}),
+            "app refresh": lambda: _refresh(browser, app_token),
+            "app code": lambda: _exchange(browser, back["code"]),
+            "portal code": lambda: browser.post(f"{api}/oauth/account/callback", json={"code": portal["code"], "state": state}),
+            "switch off": lambda: browser.delete(f"{api}/me", headers=headers),
+        }[flow]()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    # Switching off writes the person's own row first, which locks it just as well.
+    assert len(seen) > 1 and (seen[0] == "lock" or seen[0].startswith("UPDATE users")), seen
+
+
 @pytest.mark.parametrize("way", ["reset", "change"])
 async def test_a_password_change_is_timed_once_the_person_is_locked(browser, session_factory, settings, codes, monkeypatch, way):
     """Timed earlier, a return code made while it waits for the lock would look newer than the change, and survive."""

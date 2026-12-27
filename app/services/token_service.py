@@ -45,6 +45,9 @@ class TokenService:
         return token, expires_in
 
     async def create_pair(self, user: User, membership: Membership) -> tuple[str, str, int]:
+        user = await self.lock_user(user.id)
+        if user is None or not user.is_active:  # switched off or removed since the caller looked
+            raise AuthError("Invalid or expired sign-in", code="oauth_state_invalid")
         access_token, expires_in = await self.create_access_token(
             user_id=str(user.id),
             email=user.email,
@@ -133,9 +136,18 @@ class TokenService:
         return user, successor
 
     async def lock_user(self, user_id) -> User | None:
+        """THE LOCK ORDER, for everything that changes a person or how they sign in: the person first (here), then their
+        workspace, then its subscription, then passwords, sign-ins and the rest. Two requests that follow it wait for each
+        other; in another order each can hold what the other needs, and PostgreSQL ends one with an error. After changing
+        any of this, run scripts/check_locks.py: the tests use SQLite, which cannot show it.
+
+        FOR NO KEY UPDATE: holders exclude each other, but rows that only point at the person (audit, sign-ins) can still
+        be written, so a checkout that holds the workspace is not blocked by a sign-in waiting for that workspace.
+        """
         return (
             await self.session.execute(
-                select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+                select(User).where(User.id == user_id).with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
 

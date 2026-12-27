@@ -62,7 +62,7 @@ async def limit_emails(redis: Redis | None, settings: Settings, normalized_email
     limiter = RateLimiter(redis)
     for key, limit, period in (
         (f"email_recipient:{normalized_email}", settings.RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR, 3600),
-        ("emails:invitations", settings.RATE_LIMIT_EMAILS_PER_HOUR // 3 if invitation else 0, 3600),
+        ("emails:invitations", invitation and -(-settings.RATE_LIMIT_EMAILS_PER_HOUR // 3), 3600),
         ("emails:minute", settings.RATE_LIMIT_EMAILS_PER_MINUTE, 60),
         ("emails:hour", settings.RATE_LIMIT_EMAILS_PER_HOUR, 3600),
     ):
