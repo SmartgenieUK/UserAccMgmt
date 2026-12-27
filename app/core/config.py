@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     ACCOUNT_RESOURCE: str | None = None  # the one address the app's tokens are good for (their audience)
     ACCOUNT_CLIENTS: dict[str, str] = {}  # client id -> the one exact address its sign-ins return to, as JSON
     ACCOUNT_PORTAL_REDIRECT_URI: str | None = None
+    ACCOUNT_GOOGLE_CLIENT_ID: str | None = None  # the page's own Google client; unset, it uses GOOGLE_CLIENT_ID
+    ACCOUNT_GOOGLE_CLIENT_SECRET: str | None = None
+    ACCOUNT_PRODUCT_NAME: str | None = None  # what the page says people are signing in to
+    ACCOUNT_TERMS_URL: str | None = None
+    ACCOUNT_SUPPORT_EMAIL: str | None = None
     ACCOUNT_CODE_FALLBACK: bool = True  # offer an emailed code when Google does not work for someone
 
     # Entra custom-claims-provider (W3). ENTRA_ISSUER selects the tenant type as config, not code:
@@ -237,6 +242,10 @@ class Settings(BaseSettings):
             raise ValueError("ACCOUNT_ISSUER must differ from JWT_ISSUER")
         if not self.ACCOUNT_RESOURCE or self.ACCOUNT_RESOURCE == self.JWT_AUDIENCE:
             raise ValueError("ACCOUNT_RESOURCE is required with ACCOUNT_ISSUER and must differ from JWT_AUDIENCE")
+        if not self.ACCOUNT_PRODUCT_NAME or not self.ACCOUNT_SUPPORT_EMAIL or not str(self.ACCOUNT_TERMS_URL).startswith("https://"):
+            raise ValueError("ACCOUNT_ISSUER needs ACCOUNT_PRODUCT_NAME, ACCOUNT_TERMS_URL (https) and ACCOUNT_SUPPORT_EMAIL")
+        if bool(self.ACCOUNT_GOOGLE_CLIENT_ID) != bool(self.ACCOUNT_GOOGLE_CLIENT_SECRET):
+            raise ValueError("ACCOUNT_GOOGLE_CLIENT_ID and ACCOUNT_GOOGLE_CLIENT_SECRET go together")
         return self
 
 

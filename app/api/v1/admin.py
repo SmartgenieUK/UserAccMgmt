@@ -22,6 +22,7 @@ from app.schemas.common import MessageResponse
 from app.schemas.token import TokenPayload
 from app.security.dependencies import get_current_user, require_platform_operator
 from app.services.removal_service import RemovalService, RemovalRefusal
+from app.services.token_service import TokenService
 
 router = APIRouter()
 
@@ -40,11 +41,14 @@ async def disable_user(
     user_id: str,
     data: AdminDisableRequest,
     session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
     _=Depends(require_platform_operator()),
 ):
     user = await session.get(User, user_id)
     if user:
         user.is_active = not data.disable
+        if data.disable:  # turning them on again must not bring old sign-ins back
+            await TokenService(session, settings).revoke_all_tokens_for_user(str(user.id))
         await session.commit()
     return MessageResponse(message="User updated")
 

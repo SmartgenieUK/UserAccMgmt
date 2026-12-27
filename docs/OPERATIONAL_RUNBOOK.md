@@ -183,9 +183,12 @@ On only while `ACCOUNT_ISSUER` is set. To switch it off, remove that setting; pe
 
 Settings: `ACCOUNT_ISSUER` (the page's https address, not the same as `JWT_ISSUER`), `ACCOUNT_RESOURCE` (the product
 address app tokens are for), `ACCOUNT_CLIENTS` (JSON: app id to its one return address), `ACCOUNT_PORTAL_REDIRECT_URI`,
+`ACCOUNT_PRODUCT_NAME`, `ACCOUNT_TERMS_URL` and `ACCOUNT_SUPPORT_EMAIL` (shown on the page; the service does not start
+without them), `ACCOUNT_GOOGLE_CLIENT_ID` and `ACCOUNT_GOOGLE_CLIENT_SECRET` (the page's own Google client, so Google can
+show the product's name; without them it uses `GOOGLE_CLIENT_ID`),
 `ACCOUNT_CODE_FALLBACK` (offer a code when Google fails; default true), `RATE_LIMIT_EMAILS_PER_MINUTE` and
 `RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes sent; 0 means none; keep them under the email service's own limits).
-Google's client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
+That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
 
 - Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.
 - Everyone gets "too many tries": the caps on all sending are used up. They reopen by themselves.

@@ -12,6 +12,8 @@ import json
 import logging
 import re
 import secrets
+import uuid
+from datetime import datetime
 from urllib.parse import urlencode
 
 from email_validator import EmailNotValidError, validate_email
@@ -21,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.exceptions import AppError, AuthError
-from app.models import ExternalIdentity, Membership, User
+from app.models import Credential, ExternalIdentity, Membership, User
 from app.models.enums import ExternalProvider
 from app.security.jwt import create_account_token
 from app.services.audit_service import AuditService
@@ -32,6 +34,7 @@ from app.services.oauth_service import MAX_VERIFY_ATTEMPTS
 from app.services.rate_limit_service import count_hit, limit_emails
 from app.services.token_service import TokenService
 from app.utils.security import generate_pkce_pair, normalize_email
+from app.utils.time import utcnow
 
 logger = logging.getLogger("app.account")
 
@@ -68,6 +71,11 @@ class AccountSignInService:
         self.redis = redis
         self.audit = AuditService(session, settings)
         self.tokens = TokenService(session, settings)
+        if settings.ACCOUNT_GOOGLE_CLIENT_ID:  # this page's own client, so Google can show another name than elsewhere
+            settings = settings.model_copy(update={
+                "GOOGLE_CLIENT_ID": settings.ACCOUNT_GOOGLE_CLIENT_ID, "GOOGLE_CLIENT_SECRET": settings.ACCOUNT_GOOGLE_CLIENT_SECRET,
+            })
+        self.google = GoogleProvider(settings)
         if not redis:
             raise AppError("Temporarily unavailable. Try again shortly.", status_code=503, code="temporarily_unavailable")
 
@@ -132,7 +140,12 @@ class AccountSignInService:
     # --- the page ---
 
     async def open(self, request_id: str, browser: str) -> dict:
-        """The request, if it is this browser's. The first browser to open it owns it."""
+        """The request, if it is this browser's. The first browser to open it owns it.
+
+        One that sends no cookie never opened the page, so it can neither own a request nor go on with one.
+        """
+        if not browser:
+            raise SignInError(RUN_OUT, code="request_invalid")
         request = await self._get("request", request_id)
         if not request:
             raise SignInError(RUN_OUT, code="request_invalid")
@@ -153,12 +166,12 @@ class AccountSignInService:
         except EmailNotValidError:
             raise SignInError("Please type a full email address.", code="email_invalid")
         request.update(email=email, google_failed=False)
-        if normalize_email(email).rpartition("@")[2] in GOOGLE_MAIL_DOMAINS and self.settings.GOOGLE_CLIENT_ID:
+        if normalize_email(email).rpartition("@")[2] in GOOGLE_MAIL_DOMAINS and self.google.client_id:
             await self._put("request", request_id, request, REQUEST_SECONDS)
             state = secrets.token_urlsafe(32)
             verifier, challenge = generate_pkce_pair()
             await self._put("google", state, {"request": request_id, "verifier": verifier}, REQUEST_SECONDS)
-            return await GoogleProvider(self.settings).authorization_url(
+            return await self.google.authorization_url(
                 state=state, redirect_uri=self._google_return, code_challenge=challenge, login_hint=email
             )
         await self._send_code(request_id, request)
@@ -179,7 +192,7 @@ class AccountSignInService:
         await self._put("otp", request_id, {"otp": otp, "email": request["email"]}, REQUEST_SECONDS)
         await self.redis.delete(f"account:otp:{request_id}:tries")  # a new code gets its own tries
         try:
-            await mailer.send_verification_email(request["email"], otp)
+            await mailer.send_sign_in_code_email(request["email"], otp)
         except Exception as exc:  # noqa: BLE001 - whatever the email service raises, the person can only try again
             logger.error("sign-in code not sent: %s", type(exc).__name__)
             raise SignInError("We could not send the email. Please try again shortly.", status_code=503, code="email_failed")
@@ -214,12 +227,11 @@ class AccountSignInService:
             raise SignInError(RUN_OUT, code="request_invalid")
         request_id = sent["request"]
         request = await self.open(request_id, browser)
-        provider = GoogleProvider(self.settings)
         info = None
         try:
             if code:
-                info = await provider.fetch_user_info(
-                    await provider.exchange_code(code=code, redirect_uri=self._google_return, code_verifier=sent["verifier"])
+                info = await self.google.fetch_user_info(
+                    await self.google.exchange_code(code=code, redirect_uri=self._google_return, code_verifier=sent["verifier"])
                 )
         except Exception as exc:  # noqa: BLE001 - any failure at Google's end leads to the same offer
             logger.warning("google sign-in failed: %s", type(exc).__name__)
@@ -269,7 +281,7 @@ class AccountSignInService:
         )
         await self.session.commit()
         code = secrets.token_urlsafe(32)
-        await self._put("return", code, {**request, "user_id": str(user.id)}, RETURN_CODE_SECONDS)
+        await self._put("return", code, {**request, "user_id": str(user.id), "issued": utcnow().isoformat()}, RETURN_CODE_SECONDS)
         return self._return_url(request["return_to"], {"code": code}, request["state"], request.get("client_id"))
 
     async def _membership(self, user: User | None) -> Membership | None:
@@ -282,7 +294,7 @@ class AccountSignInService:
         sent = await self._take("return", code)
         if not sent or sent.get("client_id") or not hmac.compare_digest(sent["state"].encode(), state.encode()):
             raise AuthError("Invalid or expired sign-in", code="oauth_state_invalid")
-        user = await self.session.get(User, sent["user_id"])
+        user = await self._signed_in_person(sent)
         membership = await self._membership(user)
         if membership is None:
             raise AuthError("Invalid or expired sign-in", code="oauth_state_invalid")
@@ -334,7 +346,14 @@ class AccountSignInService:
             or not hmac.compare_digest(sent["code_challenge"], challenge)
         ):
             raise OAuthError("invalid_grant")
-        user = await self.session.get(User, sent["user_id"])
+        user = await self._signed_in_person(sent)
         if user is None:
             raise OAuthError("invalid_grant")
         return user
+
+    async def _signed_in_person(self, sent: dict) -> User | None:
+        """Whose return code this is; None if their password was set or changed after it was made, which ends every
+        sign-in. Their row stays locked until we commit, so a reset at the same moment comes wholly before or after."""
+        user = await self.tokens.lock_user(uuid.UUID(sent["user_id"]))
+        changed = user and await self.session.scalar(select(Credential.password_changed_at).where(Credential.user_id == user.id))
+        return None if changed and changed >= datetime.fromisoformat(sent["issued"]) else user

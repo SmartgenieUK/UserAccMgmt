@@ -197,7 +197,7 @@ class AuthService:
             user.credential.password_hash = password_hash
             user.credential.password_changed_at = utcnow()
         else:  # an Entra-only account: the emailed code proves the address, as for any reset, so set a first password
-            user.credential = Credential(user_id=user.id, password_hash=password_hash)
+            user.credential = Credential(user_id=user.id, password_hash=password_hash, password_changed_at=utcnow())
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_reset", user_id=str(user.id))
         await self.session.commit()

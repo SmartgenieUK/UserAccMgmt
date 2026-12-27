@@ -115,13 +115,13 @@ class TokenService:
         refresh = await self._find(token, client_id)
         # The person's row is locked first, here and in revoke_all_tokens_for_user, so ending every sign-in cannot
         # miss a successor that is being made at the same moment.
-        user = await self._lock_user(refresh.user_id)
+        user = await self.lock_user(refresh.user_id)
         if user is None or not user.is_active:
             raise AuthError("Invalid refresh token", code="refresh_invalid")
         await self.session.refresh(refresh)
         if refresh.revoked_at is not None or refresh.resource != self.settings.ACCOUNT_RESOURCE:
             raise AuthError("Invalid refresh token", code="refresh_invalid")
-        digest = self._keyed("next-refresh", token)
+        digest = self._keyed("next-refresh", f"{refresh.id}.{split_token(token)[1]}")
         secret = base64.urlsafe_b64encode(digest[16:48]).rstrip(b"=").decode()
         successor = f"{uuid.UUID(bytes=digest[:16], version=4)}.{secret}"
         now = utcnow()
@@ -132,7 +132,7 @@ class TokenService:
             raise AuthError("Refresh token expired or revoked", code="refresh_expired")
         return user, successor
 
-    async def _lock_user(self, user_id) -> User | None:
+    async def lock_user(self, user_id) -> User | None:
         return (
             await self.session.execute(
                 select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
@@ -141,11 +141,13 @@ class TokenService:
 
     async def rotate_refresh_token(self, token: str, ip: str | None, user_agent: str | None) -> str:
         refresh = await self.verify_refresh_token(token)
-        await self.session.execute(
-            update(RefreshToken)
-            .where(RefreshToken.id == refresh.id)
-            .values(revoked_at=utcnow(), last_used_at=utcnow())
-        )
+        await self.lock_user(refresh.user_id)  # first, as everywhere: another order can deadlock with a password reset
+        await self.session.refresh(refresh)
+        # Used by another renewal a moment ago (one time in both columns): still good, as both portals sign people out
+        # when one of two is refused. Ended since the check above, by a reset or a sign-out: refused.
+        if refresh.revoked_at is not None and refresh.revoked_at != refresh.last_used_at:
+            raise AuthError("Refresh token expired or revoked", code="refresh_expired")
+        refresh.revoked_at = refresh.last_used_at = utcnow()
         return await self.create_refresh_token(refresh.user_id, ip, user_agent)
 
     async def revoke_refresh_token(self, token: str) -> None:
@@ -155,7 +157,7 @@ class TokenService:
         )
 
     async def revoke_all_tokens_for_user(self, user_id: str) -> None:
-        await self.session.execute(select(User.id).where(User.id == user_id).with_for_update())
+        await self.lock_user(user_id)
         await self.session.execute(
             update(RefreshToken).where(RefreshToken.user_id == user_id).values(revoked_at=utcnow())
         )

@@ -44,6 +44,7 @@ def _settings(pem, **more):
         "JWT_ALGORITHM": "RS256", "JWT_PRIVATE_KEY_PEM": pem.decode(), "JWT_KID": "k1",
         "DEVGENIE_SERVICE_SECRET": SECRET, "ACCOUNT_ISSUER": ISSUER, "ACCOUNT_RESOURCE": RESOURCE,
         "ACCOUNT_CLIENTS": {CLIENT: CALLBACK}, "ACCOUNT_PORTAL_REDIRECT_URI": PORTAL,
+        "ACCOUNT_PRODUCT_NAME": "Example <App>", "ACCOUNT_TERMS_URL": "https://example.com/terms", "ACCOUNT_SUPPORT_EMAIL": "help@example.com",
         "GOOGLE_CLIENT_ID": "g-id", "GOOGLE_CLIENT_SECRET": "g-secret", **more,
     })
 
@@ -60,7 +61,7 @@ def codes(monkeypatch):
     async def send(self, to, otp):
         sent.append((to, otp))
 
-    monkeypatch.setattr(EmailService, "send_verification_email", send)
+    monkeypatch.setattr(EmailService, "send_sign_in_code_email", send)
     return sent
 
 
@@ -479,6 +480,100 @@ async def test_what_ends_the_sign_in(browser, session_factory, codes, how):
         assert (await _refresh(browser, token["refresh_token"])).json() == {"error": "invalid_grant"}
 
 
+@pytest.mark.parametrize("start", ["app", "portal"])
+@pytest.mark.parametrize("how", ["reset", "first password", "disabled"])
+async def test_a_password_reset_also_ends_a_sign_in_under_way(browser, session_factory, codes, monkeypatch, start, how):
+    async def reset_mail(self, to, otp):
+        codes.append((to, otp))
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", reset_mail)
+    email = "ada@example.org"
+    await _person(session_factory, email, password=how != "first password")
+    url, state = (await _open_from_app(browser), None) if start == "app" else await _open_from_portal(browser)
+    back = _returned(await _by_code(browser, url, email, codes), CALLBACK if start == "app" else PORTAL)
+    if how == "disabled":
+        async with session_factory() as s:
+            await s.execute(update(User).values(is_active=False))
+            await s.commit()
+    else:
+        assert (await browser.post("/api/v1/password-reset/request", json={"email": email})).status_code == 200
+        r = await browser.post("/api/v1/password-reset/confirm", json={"email": email, "otp": codes[-1][1], "new_password": "AnotherPass1!"})
+        assert r.status_code == 200, r.text
+    if start == "app":
+        assert (await _exchange(browser, back["code"])).json() == {"error": "invalid_grant"}
+    else:
+        r = await browser.post("/api/v1/oauth/account/callback", json={"code": back["code"], "state": back["state"]})
+        assert r.status_code == 401
+    assert await _count(session_factory, RefreshToken) == 0
+
+
+@pytest.mark.parametrize("who", ["operator", "themselves"])
+async def test_turning_a_person_off_ends_their_sign_ins_for_good(browser, session_factory, settings, codes, who):
+    """Turning them on again later does not bring an old sign-in back."""
+    from app.security.jwt import create_access_token
+
+    token = (await _signed_in(browser, codes))["refresh_token"]
+    async with session_factory() as s:
+        user = (await s.execute(select(User))).scalar_one()
+        org = (await s.execute(select(Organization))).scalar_one()
+    settings.PLATFORM_OPERATOR_USER_IDS = [str(user.id)]
+    access, _ = create_access_token(settings, str(user.id), user.email, "admin", str(org.id), ["platform:admin"])
+    headers = {"Authorization": f"Bearer {access}"}
+    if who == "operator":
+        r = await browser.patch(f"/api/v1/admin/users/{user.id}/disable", json={"disable": True}, headers=headers)
+    else:
+        r = await browser.delete("/api/v1/me", headers=headers)
+    assert r.status_code == 200, r.text
+    async with session_factory() as s:
+        await s.execute(update(User).values(is_active=True))
+        await s.commit()
+    assert (await _refresh(browser, token)).json() == {"error": "invalid_grant"}
+
+
+async def test_the_same_token_written_differently_has_the_same_successor(browser, codes):
+    token = (await _signed_in(browser, codes))["refresh_token"]
+    token_id, secret = token.split(".", 1)
+    answers = [(await _refresh(browser, t)).json()["refresh_token"] for t in (token, f"{token_id.upper()}.{secret}")]
+    assert answers[0] == answers[1]
+
+
+async def test_two_portal_renewals_at_once_both_work_but_not_after_a_reset(session_factory, settings, monkeypatch):
+    """Both portals sign the person out when one of two renewals is refused. Here the row changes just after the check."""
+    from app.core.exceptions import AuthError
+    from app.services.token_service import TokenService
+
+    user_id, _ = await _person(session_factory, "ada@example.org")
+    async with session_factory() as s:
+        token = await TokenService(s, settings).create_refresh_token(user_id, None, None)
+        await s.commit()
+    real = TokenService.verify_refresh_token
+
+    async def overtaken(first):
+        async def verify(self, sent):
+            row = await real(self, sent)
+            monkeypatch.setattr(TokenService, "verify_refresh_token", real)
+            async with session_factory() as other:
+                await first(TokenService(other, settings))
+                await other.commit()
+            return row
+
+        monkeypatch.setattr(TokenService, "verify_refresh_token", verify)
+        async with session_factory() as s:
+            new = await TokenService(s, settings).rotate_refresh_token(token, None, None)
+            await s.commit()
+            return new
+
+    first = []
+
+    async def renew(tokens):
+        first.append(await tokens.rotate_refresh_token(token, None, None))
+
+    token = await overtaken(renew)
+    assert first
+    with pytest.raises(AuthError):
+        await overtaken(lambda tokens: tokens.revoke_all_tokens_for_user(user_id))
+
+
 async def test_two_first_sign_ins_at_once_for_one_address(browser, session_factory, codes, monkeypatch):
     """The other one made the account a moment earlier: this one joins it instead of failing."""
     from sqlalchemy.exc import IntegrityError
@@ -547,6 +642,19 @@ async def test_the_page_is_safe_to_show(browser):
     assert "Claude Code" in r.text and "<script" not in r.text
 
 
+async def test_the_page_names_the_product_its_terms_and_where_to_get_help(browser):
+    page = (await browser.get(await _open_from_app(browser))).text
+    assert "Sign in to Example &lt;App&gt;" in page and "New here?" in page
+    assert 'By continuing you agree to the <a href="https://example.com/terms">Example &lt;App&gt; Terms</a>' in page
+    assert "connecting Example &lt;App&gt; to Claude Code" in page
+    url, _ = await _open_from_portal(browser)
+    assert "Claude Code" not in (await browser.get(url)).text
+    failed = await browser.get("/signin", params={"request": "unknown"})
+    assert failed.status_code == 400
+    for text in (page, failed.text):
+        assert "mailto:help@example.com" in text and "<App>" not in text
+
+
 async def test_only_the_browser_that_started_can_go_on(browser, codes):
     url = await _open_from_app(browser)
     rid = _request_id(url)
@@ -565,6 +673,19 @@ async def test_only_the_browser_that_started_can_come_back_from_google(browser, 
     async with other_browser() as thief:
         assert (await thief.get("/signin/google/return", params={"code": "c", "state": state})).status_code == 400
     assert (await browser.get("/signin/google/return", params={"code": "c", "state": state})).status_code == 400  # and it is spent
+
+
+async def test_a_browser_without_the_pages_cookie_cannot_start_or_finish(browser, google, codes):
+    """Otherwise someone could start a sign-in by hand, send the Google link to its victim, and so skip the page."""
+    google.update({"sub": "g-1", "email": "ada@gmail.com", "email_verified": True})
+    start = await browser.get("/oauth/authorize", params=_authorize())
+    request = _request_id(start.headers["location"])
+    async with other_browser() as bare:
+        for path, form in (("/signin", {"email": "ada@gmail.com"}), ("/signin", {"email": "ada@example.org"}),
+                           ("/signin/send", {}), ("/signin/code", {"code": "000000"})):
+            assert (await bare.post(path, data={"request": request, **form})).status_code == 400
+    assert codes == []
+    assert (await browser.get("/signin", params={"request": request})).status_code == 200  # it still has no owner
 
 
 async def test_the_page_says_the_same_whether_or_not_there_is_an_account(browser, session_factory, codes):
@@ -668,6 +789,26 @@ async def test_no_code_for_gmail_unless_google_failed_or_if_switched_off(browser
     assert codes == []
 
 
+async def test_the_page_can_have_its_own_google_client(browser, settings, google, monkeypatch):
+    seen = []
+    real = oauth_providers.AsyncOAuth2Client
+
+    class Client(real):
+        def __init__(self, *args, **kwargs):
+            seen.append((kwargs.get("client_id"), kwargs.get("client_secret")))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(oauth_providers, "AsyncOAuth2Client", Client)
+    google.update({"sub": "g-1", "email": "ada@gmail.com", "email_verified": True})
+    _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
+    assert {c for c, _ in seen} == {"g-id"}
+    seen.clear()
+    settings.ACCOUNT_GOOGLE_CLIENT_ID, settings.ACCOUNT_GOOGLE_CLIENT_SECRET = "page-id", "page-secret"
+    _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
+    assert {c for c, _ in seen} == {"page-id"} and ("page-id", "page-secret") in seen
+    assert settings.GOOGLE_CLIENT_ID == "g-id"  # the older route keeps its own
+
+
 async def test_without_a_google_client_gmail_gets_a_code(browser, settings, codes):
     app.dependency_overrides[get_settings] = lambda: settings.model_copy(update={"GOOGLE_CLIENT_ID": None})
     _returned(await _by_code(browser, await _open_from_app(browser), "ada@gmail.com", codes))
@@ -704,10 +845,13 @@ async def test_the_record_holds_no_codes_or_addresses(browser, session_factory, 
 @pytest.mark.parametrize("wrong", [
     {"JWT_ALGORITHM": "HS256"}, {"ACCOUNT_ISSUER": "http://account.example.com"}, {"ACCOUNT_ISSUER": ISSUER + "/"},
     {"ACCOUNT_ISSUER": "https://uam.example.com"}, {"ACCOUNT_RESOURCE": None}, {"ACCOUNT_RESOURCE": "uam"},
+    {"ACCOUNT_TERMS_URL": None}, {"ACCOUNT_TERMS_URL": "javascript:x"}, {"ACCOUNT_PRODUCT_NAME": None}, {"ACCOUNT_SUPPORT_EMAIL": None},
+    {"ACCOUNT_GOOGLE_CLIENT_ID": "only-half"}, {"ACCOUNT_GOOGLE_CLIENT_SECRET": "only-half"},
 ])
 def test_half_a_set_up_does_not_start(rsa_keypair, wrong):
     good = {"JWT_ALGORITHM": "RS256", "JWT_PRIVATE_KEY_PEM": rsa_keypair[0].decode(), "JWT_ISSUER": "https://uam.example.com",
-            "ACCOUNT_ISSUER": ISSUER, "ACCOUNT_RESOURCE": RESOURCE, "ACCOUNT_CLIENTS": {CLIENT: CALLBACK}}
+            "ACCOUNT_ISSUER": ISSUER, "ACCOUNT_RESOURCE": RESOURCE, "ACCOUNT_CLIENTS": {CLIENT: CALLBACK},
+            "ACCOUNT_PRODUCT_NAME": "Example <App>", "ACCOUNT_TERMS_URL": "https://example.com/terms", "ACCOUNT_SUPPORT_EMAIL": "help@example.com"}
     Settings(**good)
     with pytest.raises(ValueError):
         Settings(**{**good, **wrong})

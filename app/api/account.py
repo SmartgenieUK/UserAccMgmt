@@ -34,9 +34,9 @@ def _service(
 
 
 _STYLE = """
-body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,"Segoe UI",Arial,sans-serif;background:#f1f5f9;color:#0f172a}
+body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#f1f5f9;color:#0f172a}
 main{box-sizing:border-box;width:100%;max-width:420px;padding:32px;background:#fff;border:1px solid #cbd5e1;border-radius:12px}
-h1{margin:0 0 8px;font-size:1.5rem}p{line-height:1.5}label{display:block;margin:16px 0 6px;font-weight:600}
+h1{margin:0;font-size:1.5rem}h1+p{margin-top:4px}p{line-height:1.5;margin:12px 0}label{display:block;margin:16px 0 6px;font-weight:600}
 input,button{box-sizing:border-box;width:100%;padding:12px;font-size:1rem;border-radius:8px}
 input{border:1px solid #64748b}button{margin-top:16px;border:0;background:#1d4ed8;color:#fff;font-weight:600;cursor:pointer}
 button.quiet{background:#fff;color:#1d4ed8;border:1px solid #1d4ed8}.error{color:#b91c1c}.note{font-size:.9rem;color:#475569}
@@ -44,10 +44,13 @@ button.quiet{background:#fff;color:#1d4ed8;border:1px solid #1d4ed8}.error{color
 
 
 def _page(settings: Settings, body: str, status: int = 200) -> HTMLResponse:
+    product, support = escape(settings.ACCOUNT_PRODUCT_NAME), escape(settings.ACCOUNT_SUPPORT_EMAIL)
     html = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in: SmartGenie account</title>'
-        f"<style>{_STYLE}</style></head><body><main><h1>Sign in</h1><p>SmartGenie account</p>{body}</main></body></html>"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Sign in to {product}</title>"
+        f"<style>{_STYLE}</style></head><body><main><h1>Sign in to {product}</h1><p>with your SmartGenie account</p>{body}"
+        f'<p class="note">Stuck? Email <a href="mailto:{support}">{support}</a></p></main></body></html>'
     )
     # Some browsers apply form-action to where a form's answer redirects as well, so the return addresses are listed.
     returns = {settings.ACCOUNT_PORTAL_REDIRECT_URI, *settings.ACCOUNT_CLIENTS.values()} - {None}
@@ -70,15 +73,18 @@ def _form(action: str, request_id: str, fields: str) -> str:
 
 
 def _address_page(settings: Settings, request_id: str, request: dict, error: str | None = None, status: int = 200) -> HTMLResponse:
+    product = escape(settings.ACCOUNT_PRODUCT_NAME)
     warning = (
-        '<p class="note">You are signing in to Claude Code. Go on only if you started this yourself, on this computer. '
+        f'<p class="note">You are connecting {product} to Claude Code. Go on only if you started this yourself, on this computer. '
         "Never send anyone the address this page returns you to.</p>"
     ) if request.get("client_id") else ""
-    return _page(settings, _error(error) + _form("/signin", request_id, (
+    new = "<p>New here? Just type your address: we'll create a free account.</p>"
+    terms = f'<p class="note">By continuing you agree to the <a href="{escape(settings.ACCOUNT_TERMS_URL)}">{product} Terms</a>.</p>'
+    return _page(settings, _error(error) + new + _form("/signin", request_id, (
         '<label for="email">Your email address</label>'
         '<input id="email" name="email" type="email" autocomplete="email" maxlength="320" required autofocus>'
         "<button>Continue</button>"
-    )) + warning, status)
+    )) + terms + warning, status)
 
 
 def _code_page(settings: Settings, request_id: str, request: dict, error: str | None = None, status: int = 200) -> HTMLResponse:
