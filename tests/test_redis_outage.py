@@ -235,15 +235,17 @@ async def test_not_ready(client, monkeypatch):
 
 @pytest.fixture
 async def silent_redis(monkeypatch):
-    """A Redis that takes the connection and never answers."""
+    """A Redis that takes the connection and never answers. Gives the list of connections it was sent."""
+    connections = []
 
     async def silent(reader, writer):
+        connections.append(writer)
         await reader.read()
         writer.close()
 
     server = await asyncio.start_server(silent, "127.0.0.1", 0)
     await _use(monkeypatch, f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}")
-    yield
+    yield connections
     await app.state.redis.close()
     server.close()
 
@@ -254,12 +256,13 @@ async def _timed(request):
 
 
 async def test_a_silent_redis_does_not_make_devgenie_give_up(client, silent_redis):
-    """DevGenie gives its whole account lookup 2 seconds. After one short wait the next requests do not wait at all."""
+    """DevGenie gives its whole account lookup 2 seconds. After one short wait the next requests leave Redis alone."""
     lookup = "/internal/entitlements/by-subject?provider=entra&oid=o&product=devgenie"
     r, took = await _timed(client.get(lookup))
     assert r.status_code == 404 and took < 1  # 404: no service secret is set here
-    r, took = await _timed(client.get(lookup))
-    assert r.status_code == 404 and took < 0.1
+    assert len(silent_redis) == 1
+    assert (await client.get(lookup)).status_code == 404
+    assert len(silent_redis) == 1
 
 
 async def test_sign_in_stays_closed_while_redis_is_silent(fresh_client, person, silent_redis):  # noqa: F811
