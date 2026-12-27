@@ -41,14 +41,16 @@ app = FastAPI(
 app.add_exception_handler(AppError, app_error_handler)
 app.add_exception_handler(RedisError, redis_error_handler)
 
+# The last one added runs first. The request log is outside the overall limit, so it shows the wait for Redis and the
+# refusals. Metrics are inside it, because they keep an entry for every path asked for.
 app.add_middleware(RequestIdMiddleware)
-app.add_middleware(LoggingMiddleware)
-app.add_middleware(TenantContextMiddleware)
 
 if settings.METRICS_ENABLED:
     app.add_middleware(MetricsMiddleware)
 
 app.add_middleware(GlobalRateLimitMiddleware)
+app.add_middleware(LoggingMiddleware)
+app.add_middleware(TenantContextMiddleware)
 
 app.add_middleware(
     CORSMiddleware,

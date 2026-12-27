@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -15,6 +16,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import get_settings
+from app.core.exceptions import RateLimitError
 from app.db.redis import init_redis
 from app.db.session import get_session
 from app.main import app
@@ -22,7 +24,7 @@ from app.models import Credential
 from app.services.oauth_service import OAuthState, OAuthStateStore
 from app.services.rate_limit_service import InMemoryRateLimiter, count_hit
 from tests.conftest import FakePipeline
-from tests.test_password_guessing import EMAIL, NEW_PASSWORD, PASSWORD, codes, person  # noqa: F401  (fixtures)
+from tests.test_password_guessing import EMAIL, NEW_PASSWORD, PASSWORD, _audit, codes, person  # noqa: F401  (fixtures)
 
 UNAVAILABLE = {"error": {"code": "temporarily_unavailable", "message": "Temporarily unavailable. Try again shortly."}}
 REFUSES = "redis://127.0.0.1:1"
@@ -179,6 +181,37 @@ async def test_a_sign_in_state_works_once_even_for_two_requests_together(fake_re
     fake_redis.get = slow_get
     got = await asyncio.gather(store.consume("s"), store.consume("s"), return_exceptions=True)
     assert sorted(type(x).__name__ for x in got) == ["AuthError", "OAuthState"]
+
+
+async def test_the_limit_in_memory_forgets_addresses_that_are_done(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("app.services.rate_limit_service.time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr("app.services.rate_limit_service.MEMORY_KEYS", 3)
+    limiter = InMemoryRateLimiter()
+    for key in "abc":
+        await limiter.hit(key, 5, 60)
+    now[0] += 61
+    await limiter.hit("d", 5, 60)
+    assert set(limiter._store) == {"d"}
+
+
+async def test_the_request_log_shows_the_wait_for_redis_and_the_refusal(client, monkeypatch, caplog):
+    async def slow(*args):
+        await asyncio.sleep(0.2)
+        raise RateLimitError()
+
+    monkeypatch.setattr("app.middleware.rate_limit.limit_by_address", slow)
+    with caplog.at_level("INFO", logger="app.request"):
+        assert (await client.get("/api/v1/health")).status_code == 429
+    [line] = [r for r in caplog.records if r.name == "app.request"]
+    assert line.status_code == 429 and line.duration_ms >= 200
+
+
+async def test_a_wrong_current_password_is_not_recorded_as_a_sign_in(fresh_client, person, session_factory):  # noqa: F811
+    _, headers = await _signed_in(fresh_client)
+    body = {"current_password": "WrongPass1!", "new_password": NEW_PASSWORD}
+    await fresh_client.post("/api/v1/change-password", json=body, headers=headers)
+    assert await _audit(session_factory) == ["login_success", "current_password_failed"]
 
 
 async def test_not_ready(client, monkeypatch):

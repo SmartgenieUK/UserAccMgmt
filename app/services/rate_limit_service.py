@@ -11,6 +11,8 @@ from app.db.redis import get_redis
 
 logger = logging.getLogger("app.rate_limit")
 
+MEMORY_KEYS = 10_000  # past this many, the in-memory limiter first drops the counts that have ended
+
 
 async def count_hit(redis: Redis, key: str, period_seconds: int) -> int:
     """Add one to a counter that ends period_seconds after its first hit. Both go in one transaction: a counter left
@@ -27,6 +29,8 @@ class InMemoryRateLimiter:
 
     async def hit(self, key: str, limit: int, period_seconds: int) -> None:
         now = time.time()
+        if len(self._store) >= MEMORY_KEYS:
+            self._store = {k: v for k, v in self._store.items() if v[1] >= now}
         count, reset_at = self._store.get(key, (0, now + period_seconds))
         if now > reset_at:
             count, reset_at = 0, now + period_seconds

@@ -301,11 +301,12 @@ class AuthService:
 
     async def _refuse_password(
         self, locks: str | None, normalized_email: str, user_id: str | None = None,
+        action: str = "login_failed",
         detail: str = "Invalid credentials", code: str = "invalid_credentials",
     ) -> NoReturn:
         # Commit before raising: the session closes without committing. An address with no account is hashed, never stored.
         about = {} if user_id else {"email_hash": hashlib.sha256(normalized_email.encode()).hexdigest()}
-        await self.audit_service.log_event(action="login_failed", user_id=user_id, metadata=about)
+        await self.audit_service.log_event(action=action, user_id=user_id, metadata=about)
         if locks:
             await self.audit_service.log_event(action="account_locked", user_id=user_id, metadata={**about, "locked_for": locks})
         await self.session.commit()
@@ -319,7 +320,8 @@ class AuthService:
         locks = await self._count_password_try(user.normalized_email, address)
         if not verify_password(password, user.credential.password_hash):
             await self._refuse_password(
-                locks, user.normalized_email, str(user.id), "Invalid current password", "invalid_password"
+                locks, user.normalized_email, str(user.id),
+                "current_password_failed", "Invalid current password", "invalid_password",
             )
         await self._clear_password_tries(user.normalized_email, address)
 

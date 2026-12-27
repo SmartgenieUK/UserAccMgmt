@@ -92,7 +92,7 @@ Login (`POST /login`) performs:
 2. User + credential lookup by normalized email.
 3. Verification gate (`is_verified` must be true).
 4. Argon2 password verification; a disabled account is refused like a wrong password.
-5. Failed-attempt audit events (`login_failed`, `account_locked`), committed before the refusal.
+5. Failed-attempt audit events (`login_failed`, `current_password_failed` when changing a password or email, `account_locked`), committed before the refusal.
 6. Membership resolution (specific org or default membership).
 7. Scope derivation from role.
 8. Access token minting (short-lived JWT).
