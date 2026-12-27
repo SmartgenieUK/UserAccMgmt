@@ -248,6 +248,9 @@ class Settings(BaseSettings):
             raise ValueError("ACCOUNT_ISSUER needs RATE_LIMIT_EMAILS_PER_MINUTE and RATE_LIMIT_EMAILS_PER_HOUR")
         if bool(self.ACCOUNT_GOOGLE_CLIENT_ID) != bool(self.ACCOUNT_GOOGLE_CLIENT_SECRET):
             raise ValueError("ACCOUNT_GOOGLE_CLIENT_ID and ACCOUNT_GOOGLE_CLIENT_SECRET go together")
+        returns = [*self.ACCOUNT_CLIENTS.values(), *filter(None, [self.ACCOUNT_PORTAL_REDIRECT_URI])]
+        if "" in self.ACCOUNT_CLIENTS or not all(re.fullmatch(r"(https://|http://localhost[:/])[^\s;,]+", url) for url in returns):
+            raise ValueError("ACCOUNT_CLIENTS needs app ids, and every return address must be https or http://localhost")
         return self
 
 

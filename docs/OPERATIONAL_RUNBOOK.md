@@ -230,11 +230,13 @@ SELECT name, client_id, is_active FROM applications WHERE org_id IN (SELECT org_
    says: "Someone asked to move an account to another address. If that was not you, tell us, and give this word to nobody."
    They must give you back **both** words.
 3. If the old mailbox is already gone, the word from the **new** address is still needed, and a Google sign-in can stand in
-   for the other one, only if all of this is true. Otherwise refuse, and offer to switch the account off.
+   for the other one, only if all of this is true. Otherwise refuse, and do not
+   switch the account off either: whoever asks has proved nothing.
    - The account has exactly one Google link, made well before the trouble began.
-   - That link's address is not the old address, nor at the same work domain: whoever has the mailbox now may have that
+   - That link has an address on record, and it is not the old address, nor at the same work domain: whoever has the mailbox now may have that
      Google account too.
-   - They sign in with Google at a moment you agree, and it shows here with `"via": "google"`. A sign-in by emailed code
+   - They sign in with Google at a moment you agree, and it shows here with `"via": "google"`. Only our own sign-in
+     page records that, so until it is live this way cannot be used. A sign-in by emailed code
      proves only that someone has the old mailbox.
 
 ```sql
@@ -274,7 +276,14 @@ INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid
   jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
 ```
 
-9. Type `COMMIT;`. It must answer `COMMIT`. If it answers `ROLLBACK`, something failed and nothing has changed.
+9. Run this. It must show the **new** address. Then type `COMMIT;`, which must answer `COMMIT` with no warning.
+
+```sql
+SELECT email FROM users WHERE id = :'id';
+```
+
+   If `COMMIT;` answers `ROLLBACK`, or you saw a warning or anything about a lost connection, assume nothing: after two
+   minutes the change is undone, and what you paste next may run on its own. Start again from step 1.
 
 **C. Check it.**
 
@@ -282,7 +291,10 @@ INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid
     invitations or the applications are not as you left them, someone else is in the account: switch it off and investigate.
 
 ```sql
+BEGIN;
+SELECT id FROM users WHERE id = :'id' FOR NO KEY UPDATE;
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
+COMMIT;
 ```
 
 11. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a
@@ -296,6 +308,8 @@ want to keep, free its address just before step 6. The first answer must be `UPD
 BEGIN;
 UPDATE users SET email = 'freed-' || id || '@invalid', normalized_email = 'freed-' || id || '@invalid', is_active = false
  WHERE normalized_email = :'new' AND id = :'second_id';
+DELETE FROM external_identities WHERE user_id = :'second_id' AND id <> :'kept';
+DELETE FROM credentials WHERE user_id = :'second_id';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'second_id';
 INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'second_id', 'account_freed',
   jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
@@ -344,7 +358,8 @@ Process:
 Important:
 
 - Under `HS256`, rotating `SECRET_KEY` invalidates existing JWT sessions.
-- Under `RS256`, `SECRET_KEY` only backs CSRF (cookie mode); the signing key is `JWT_PRIVATE_KEY_PEM`.
+- Under `RS256`, `SECRET_KEY` backs CSRF (cookie mode) and the apps' refresh tokens, so rotating it signs out every app;
+  the signing key is `JWT_PRIVATE_KEY_PEM`.
 - Schedule user-impacting rotations in maintenance windows.
 
 Signing-key rotation (`RS256`):

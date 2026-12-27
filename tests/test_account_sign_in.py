@@ -1050,6 +1050,8 @@ async def test_the_record_holds_no_codes_or_addresses(browser, session_factory, 
     {"ACCOUNT_ISSUER": "https://uam.example.com"}, {"ACCOUNT_RESOURCE": None}, {"ACCOUNT_RESOURCE": "uam"},
     {"RATE_LIMIT_EMAILS_PER_MINUTE": 0}, {"RATE_LIMIT_EMAILS_PER_HOUR": 0}, {"ACCOUNT_TERMS_URL": None}, {"ACCOUNT_TERMS_URL": "javascript:x"}, {"ACCOUNT_PRODUCT_NAME": None}, {"ACCOUNT_SUPPORT_EMAIL": None},
     {"ACCOUNT_GOOGLE_CLIENT_ID": "only-half"}, {"ACCOUNT_GOOGLE_CLIENT_SECRET": "only-half"},
+    {"ACCOUNT_CLIENTS": {"": CALLBACK}}, {"ACCOUNT_CLIENTS": {CLIENT: "http://example.com/back"}},
+    {"ACCOUNT_CLIENTS": {CLIENT: "http://localhost.example.com/back"}}, {"ACCOUNT_PORTAL_REDIRECT_URI": "https://example.com; script-src *"},
 ])
 def test_half_a_set_up_does_not_start(rsa_keypair, wrong):
     good = {"JWT_ALGORITHM": "RS256", "JWT_PRIVATE_KEY_PEM": rsa_keypair[0].decode(), "JWT_ISSUER": "https://uam.example.com",
