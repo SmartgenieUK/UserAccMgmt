@@ -116,7 +116,8 @@ def _browser(request: Request) -> str:
 
 
 async def _limit_sends(request: Request) -> None:
-    await limit_by_address(request, "account_send", 10, 3600)
+    """A whole team can share one network address, so this is well above one person's use."""
+    await limit_by_address(request, "account_send", 30, 3600)
 
 
 TOO_MANY = "Too many tries. Please wait a while and try again."
@@ -188,8 +189,10 @@ async def give_address(
     except AppError as exc:
         return _page(settings, _error(_words(exc)), exc.status_code)
     try:
-        await _limit_sends(request)
         google = await service.give_address(request_id, signing_in, email)
+        if not google:
+            await _limit_sends(request)
+            await service.send_code(request_id, signing_in)
     except AppError as exc:
         return _address_page(settings, request_id, signing_in, _words(exc), exc.status_code)
     return _go(google) if google else _code_page(settings, request_id, signing_in)

@@ -43,6 +43,7 @@ def main() -> None:
             "ACCOUNT_PORTAL_REDIRECT_URI": "http://localhost:8000/portal/return",
             "ACCOUNT_PRODUCT_NAME": "Local Product", "ACCOUNT_TERMS_URL": "https://example.com/terms",
             "ACCOUNT_SUPPORT_EMAIL": "support@example.com",
+            "RATE_LIMIT_EMAILS_PER_MINUTE": "1000", "RATE_LIMIT_EMAILS_PER_HOUR": "1000",
             "DEVGENIE_SERVICE_SECRET": "local-only-service-secret-0123456789",
         }.items():
             os.environ.setdefault(name, value)

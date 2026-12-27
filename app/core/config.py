@@ -244,6 +244,8 @@ class Settings(BaseSettings):
             raise ValueError("ACCOUNT_RESOURCE is required with ACCOUNT_ISSUER and must differ from JWT_AUDIENCE")
         if not self.ACCOUNT_PRODUCT_NAME or not self.ACCOUNT_SUPPORT_EMAIL or not str(self.ACCOUNT_TERMS_URL).startswith("https://"):
             raise ValueError("ACCOUNT_ISSUER needs ACCOUNT_PRODUCT_NAME, ACCOUNT_TERMS_URL (https) and ACCOUNT_SUPPORT_EMAIL")
+        if not self.RATE_LIMIT_EMAILS_PER_MINUTE or not self.RATE_LIMIT_EMAILS_PER_HOUR:
+            raise ValueError("ACCOUNT_ISSUER needs RATE_LIMIT_EMAILS_PER_MINUTE and RATE_LIMIT_EMAILS_PER_HOUR")
         if bool(self.ACCOUNT_GOOGLE_CLIENT_ID) != bool(self.ACCOUNT_GOOGLE_CLIENT_SECRET):
             raise ValueError("ACCOUNT_GOOGLE_CLIENT_ID and ACCOUNT_GOOGLE_CLIENT_SECRET go together")
         return self

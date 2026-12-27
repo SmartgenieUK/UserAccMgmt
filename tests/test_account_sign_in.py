@@ -598,6 +598,15 @@ async def test_two_first_sign_ins_at_once_for_one_address(browser, session_facto
     assert len(calls) == 2
 
 
+async def test_refreshing_works_when_the_service_started_without_redis(browser, codes):
+    first = await _signed_in(browser, codes)
+    app.state.redis = None
+    assert (await _refresh(browser, first["refresh_token"])).status_code == 200
+    assert (await _exchange(browser, "any")).status_code == 503
+    assert (await browser.get("/oauth/authorize", params=_authorize())).status_code == 503
+    assert (await browser.get("/api/v1/oauth/account/authorize")).status_code == 503
+
+
 async def test_an_older_version_cannot_use_an_apps_token(browser, session_factory, codes):
     """Before app tokens, /refresh looked a row up by id and checked the hash of what followed the first dot. Going
     back to such a version, or running beside one, must not turn an app's token into an ordinary one."""
@@ -735,6 +744,21 @@ async def test_the_caps_for_all_sending(browser, settings, codes, cap):
     assert r.status_code == 429 and len(codes) == 2
 
 
+async def test_a_team_behind_one_network_can_sign_up_together(browser, fake_redis, google, codes):
+    """Only emailed codes count towards the network's limit: going to Google sends nothing."""
+    async def type_address(email):
+        for key in [k for k in fake_redis.store if "global" in k]:  # this is an hour's worth, not a minute's
+            del fake_redis.store[key]
+        return await _type_address(browser, await _open_from_app(browser), email)
+
+    for i in range(35):
+        assert (await type_address(f"p{i}@gmail.com")).status_code == 303
+    for i in range(30):
+        assert (await type_address(f"p{i}@example.org")).status_code == 200
+    r = await type_address("p30@example.org")
+    assert r.status_code == 429 and "Too many tries" in r.text and len(codes) == 30
+
+
 async def test_an_address_that_cannot_be_one(browser, codes):
     for email in ("", "ada", "a@b", "a@b.c\r\nBcc: x@y.z", "x" * 330 + "@example.org", "<b>@example.org"):
         r = await _type_address(browser, await _open_from_app(browser), email)
@@ -845,12 +869,12 @@ async def test_the_record_holds_no_codes_or_addresses(browser, session_factory, 
 @pytest.mark.parametrize("wrong", [
     {"JWT_ALGORITHM": "HS256"}, {"ACCOUNT_ISSUER": "http://account.example.com"}, {"ACCOUNT_ISSUER": ISSUER + "/"},
     {"ACCOUNT_ISSUER": "https://uam.example.com"}, {"ACCOUNT_RESOURCE": None}, {"ACCOUNT_RESOURCE": "uam"},
-    {"ACCOUNT_TERMS_URL": None}, {"ACCOUNT_TERMS_URL": "javascript:x"}, {"ACCOUNT_PRODUCT_NAME": None}, {"ACCOUNT_SUPPORT_EMAIL": None},
+    {"RATE_LIMIT_EMAILS_PER_MINUTE": 0}, {"RATE_LIMIT_EMAILS_PER_HOUR": 0}, {"ACCOUNT_TERMS_URL": None}, {"ACCOUNT_TERMS_URL": "javascript:x"}, {"ACCOUNT_PRODUCT_NAME": None}, {"ACCOUNT_SUPPORT_EMAIL": None},
     {"ACCOUNT_GOOGLE_CLIENT_ID": "only-half"}, {"ACCOUNT_GOOGLE_CLIENT_SECRET": "only-half"},
 ])
 def test_half_a_set_up_does_not_start(rsa_keypair, wrong):
     good = {"JWT_ALGORITHM": "RS256", "JWT_PRIVATE_KEY_PEM": rsa_keypair[0].decode(), "JWT_ISSUER": "https://uam.example.com",
-            "ACCOUNT_ISSUER": ISSUER, "ACCOUNT_RESOURCE": RESOURCE, "ACCOUNT_CLIENTS": {CLIENT: CALLBACK},
+            "ACCOUNT_ISSUER": ISSUER, "ACCOUNT_RESOURCE": RESOURCE, "ACCOUNT_CLIENTS": {CLIENT: CALLBACK}, "RATE_LIMIT_EMAILS_PER_MINUTE": 9, "RATE_LIMIT_EMAILS_PER_HOUR": 33,
             "ACCOUNT_PRODUCT_NAME": "Example <App>", "ACCOUNT_TERMS_URL": "https://example.com/terms", "ACCOUNT_SUPPORT_EMAIL": "help@example.com"}
     Settings(**good)
     with pytest.raises(ValueError):

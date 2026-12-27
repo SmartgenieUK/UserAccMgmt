@@ -187,7 +187,7 @@ address app tokens are for), `ACCOUNT_CLIENTS` (JSON: app id to its one return a
 without them), `ACCOUNT_GOOGLE_CLIENT_ID` and `ACCOUNT_GOOGLE_CLIENT_SECRET` (the page's own Google client, so Google can
 show the product's name; without them it uses `GOOGLE_CLIENT_ID`),
 `ACCOUNT_CODE_FALLBACK` (offer a code when Google fails; default true), `RATE_LIMIT_EMAILS_PER_MINUTE` and
-`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes sent; 0 means none; keep them under the email service's own limits).
+`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes sent, required while the page is on; keep them under the email service's own limits).
 That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
 
 - Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.

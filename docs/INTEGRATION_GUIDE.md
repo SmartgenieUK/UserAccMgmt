@@ -189,7 +189,7 @@ To try it on your own machine with a pretend Google and mailbox: `python scripts
 | Emailed codes | 6 digits, 10 minutes, single use |
 | Emails to one address | 3 an hour |
 | Reset requests from one network | 5 an hour |
-| Addresses given to the sign-in page from one network | 10 an hour |
+| Codes sent by the sign-in page to people on one network | 30 an hour |
 | Sign-ins from one network | 10 a minute |
 | Wrong passwords before lock (sign-in, change password and change email count together) | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
 | Sign-in round trip (`state`) | 10 minutes |

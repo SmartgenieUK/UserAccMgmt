@@ -68,7 +68,7 @@ class AccountSignInService:
     def __init__(self, session: AsyncSession, settings: Settings, redis):
         self.session = session
         self.settings = settings
-        self.redis = redis
+        self._redis = redis
         self.audit = AuditService(session, settings)
         self.tokens = TokenService(session, settings)
         if settings.ACCOUNT_GOOGLE_CLIENT_ID:  # this page's own client, so Google can show another name than elsewhere
@@ -76,8 +76,13 @@ class AccountSignInService:
                 "GOOGLE_CLIENT_ID": settings.ACCOUNT_GOOGLE_CLIENT_ID, "GOOGLE_CLIENT_SECRET": settings.ACCOUNT_GOOGLE_CLIENT_SECRET,
             })
         self.google = GoogleProvider(settings)
-        if not redis:
+
+    @property
+    def redis(self):
+        """Everything here needs Redis except an app's refresh, which must go on working without it."""
+        if not self._redis:
             raise AppError("Temporarily unavailable. Try again shortly.", status_code=503, code="temporarily_unavailable")
+        return self._redis
 
     # --- short-lived records ---
 
@@ -160,7 +165,7 @@ class AccountSignInService:
         return request
 
     async def give_address(self, request_id: str, request: dict, typed: str) -> str | None:
-        """The Google address to go to, or None: a code was sent."""
+        """Keep the address typed. Returns the Google address to go to, or None: this person needs a code."""
         try:
             email = validate_email(typed.strip(), check_deliverability=False).normalized
         except EmailNotValidError:
@@ -174,16 +179,15 @@ class AccountSignInService:
             return await self.google.authorization_url(
                 state=state, redirect_uri=self._google_return, code_challenge=challenge, login_hint=email
             )
-        await self._send_code(request_id, request)
         return None
 
     async def send_after_google_failed(self, request_id: str, request: dict) -> None:
         """Only to the address typed, and only once Google has not worked for it."""
         if not request.get("google_failed") or not self.settings.ACCOUNT_CODE_FALLBACK:
             raise SignInError(RUN_OUT, code="request_invalid")
-        await self._send_code(request_id, request)
+        await self.send_code(request_id, request)
 
-    async def _send_code(self, request_id: str, request: dict) -> None:
+    async def send_code(self, request_id: str, request: dict) -> None:
         email = normalize_email(request["email"])
         await limit_emails(self.redis, self.settings, email)
         mailer = EmailService(self.settings)
