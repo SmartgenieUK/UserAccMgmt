@@ -317,6 +317,8 @@ INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid
 
 If they use Google with the new address, its link sits on that second account. Move it in step 7 only if that account has
 exactly one Google link and they sign in with it at a moment you agree, seen as in step 3, before you free the address.
+Keep the second account's id and this proof in the ticket: once it is freed they cannot sign in there again, so if you have
+to start again, use those.
 
 ### 7.2 Backup Strategy (Azure PostgreSQL)
 
