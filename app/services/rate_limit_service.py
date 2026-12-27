@@ -12,6 +12,15 @@ from app.db.redis import get_redis
 logger = logging.getLogger("app.rate_limit")
 
 
+async def count_hit(redis: Redis, key: str, period_seconds: int) -> int:
+    """Add one to a counter that ends period_seconds after its first hit. Both go in one transaction: a counter left
+    without an end time, because Redis went away in between, would refuse its caller for good."""
+    pipe = redis.pipeline()
+    pipe.set(key, 0, ex=period_seconds, nx=True)
+    pipe.incr(key)
+    return (await pipe.execute())[1]
+
+
 class InMemoryRateLimiter:
     def __init__(self):
         self._store: dict[str, tuple[int, float]] = {}
@@ -36,10 +45,7 @@ class RateLimiter:
         if not self.redis:
             await self.memory.hit(key, limit, period_seconds)
             return
-        count = await self.redis.incr(key)
-        if count == 1:
-            await self.redis.expire(key, period_seconds)
-        if count > limit:
+        if await count_hit(self.redis, key, period_seconds) > limit:
             raise RateLimitError()
 
 

@@ -62,6 +62,27 @@ class FakeRedis:
     async def expire(self, key, ttl):
         return True
 
+    def pipeline(self):
+        return FakePipeline(self)
+
+
+class FakePipeline:
+    """SET NX then INCR, applied together, as in rate_limit_service.count_hit."""
+
+    def __init__(self, redis):
+        self.redis = redis
+
+    def set(self, key, value, ex, nx):
+        assert ex > 0 and nx
+        self.key, self.value = key, value
+
+    def incr(self, key):
+        assert key == self.key
+
+    async def execute(self):
+        self.redis.store.setdefault(self.key, str(self.value))
+        return [None, await self.redis.incr(self.key)]
+
 
 @pytest.fixture()
 async def engine():

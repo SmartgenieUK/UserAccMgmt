@@ -19,7 +19,7 @@ from app.services.audit_service import AuditService
 from app.services.email_service import EmailService
 from app.services.identity_link_service import IdentityLinkService
 from app.services.oauth_providers import OAuthUserInfo, profile_hint
-from app.services.rate_limit_service import RateLimiter
+from app.services.rate_limit_service import RateLimiter, count_hit
 from app.services.token_service import TokenService
 from app.utils.security import generate_pkce_pair, normalize_email
 
@@ -133,9 +133,7 @@ class OAuthService:
         raw = await self.redis.get(key) if self.redis else None
         if not raw:
             raise AuthError("Invalid or expired code", code="otp_invalid")
-        attempts = await self.redis.incr(f"{key}:attempts")
-        if attempts == 1:
-            await self.redis.expire(f"{key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
+        attempts = await count_hit(self.redis, f"{key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
         pending = json.loads(raw)
         if attempts > MAX_VERIFY_ATTEMPTS or not hmac.compare_digest(otp.encode(), pending["otp"].encode()):
             if attempts >= MAX_VERIFY_ATTEMPTS:

@@ -172,5 +172,5 @@ row marked *, the refresh token sent is not used up.
 | Emails to one address | 3 an hour |
 | Reset requests from one network | 5 an hour |
 | Sign-ins from one network | 10 a minute |
-| Wrong passwords before lock | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
+| Wrong passwords before lock (sign-in, change password and change email count together) | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
 | Sign-in round trip (`state`) | 10 minutes |
