@@ -307,7 +307,8 @@ SELECT product, status, source, current_period_end FROM subscriptions
 ```
 
 If it has a paid plan, other members or anything they want to keep, stop. Otherwise free its address just before step 6. The
-`UPDATE users` must say `UPDATE 1`, or type `ROLLBACK;`. Then type `COMMIT;`, which must answer `COMMIT`.
+`UPDATE users` must say `UPDATE 1`, or type `ROLLBACK;`. Then type `COMMIT;`, which must answer `COMMIT`
+with no warning.
 
 ```sql
 SET idle_in_transaction_session_timeout = '2min';

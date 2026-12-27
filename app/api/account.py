@@ -112,7 +112,9 @@ def _someone_else_page(settings: Settings, request_id: str, request: dict) -> HT
     who = escape(request["google"]["email"] or "the Google account you picked")
     return _page(settings, (
         f"<p>You typed <strong>{escape(request['email'])}</strong>, but Google signed you in as <strong>{who}</strong>.</p>"
-    ) + _form("/signin/google/continue", request_id, f"<button>Continue as {who}</button>")
+    ) + _form("/signin/google/continue", request_id, (
+        f'<input type="hidden" name="shown" value="{escape(request["google"]["shown"])}"><button>Continue as {who}</button>'
+    ))
         + f'<p class="note"><a href="/signin?request={escape(request_id)}">Use another address</a></p>')
 
 
@@ -254,10 +256,10 @@ async def google_return(
 
 @router.post("/signin/google/continue")
 async def google_continue(
-    request: Request, request_id: str = Form("", alias="request"),
+    request: Request, request_id: str = Form("", alias="request"), shown: str = Form(""),
     settings: Settings = Depends(switched_on), service: AccountSignInService = Depends(_service),
 ) -> Response:
     try:
-        return _go(await service.go_on_as_google_says(request_id, await service.open(request_id, _browser(request))))
+        return _go(await service.go_on_as_google_says(request_id, await service.open(request_id, _browser(request)), shown))
     except AppError as exc:
         return _page(settings, _error(_words(exc)), exc.status_code)

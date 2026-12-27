@@ -15,7 +15,7 @@ import jwt
 import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
@@ -187,7 +187,11 @@ async def _by_google(c, url, email):
 async def _go_on(c, url, r, name):
     """Google came back as someone other than the address typed: the page names them, and nothing happens until they agree."""
     assert r.status_code == 200 and f"Continue as {name}" in r.text and "Use another address" in r.text
-    return await c.post("/signin/google/continue", data={"request": _request_id(url)})
+    return await c.post("/signin/google/continue", data=_agreed(url, r))
+
+
+def _agreed(url, page):
+    return {"request": _request_id(url), "shown": re.search(r'name="shown" value="(\w+)"', page.text)[1]}
 
 
 def _returned(r, to=CALLBACK):
@@ -960,12 +964,37 @@ async def test_google_cannot_quietly_sign_in_someone_else(browser, session_facto
     assert await _count(session_factory, User) == 0 and not [k for k in fake_redis.store if k.startswith("account:return:")]
     # Only this browser can go on, and starting again with another address forgets the one Google gave.
     async with AsyncClient(transport=ASGITransport(app=app), base_url=ISSUER) as thief:
-        assert (await thief.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400
+        assert (await thief.post("/signin/google/continue", data=_agreed(url, r))).status_code == 400
     await _type_address(browser, url, "ada@gmail.com")
-    assert (await browser.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400
+    assert (await browser.post("/signin/google/continue", data=_agreed(url, r))).status_code == 400
     assert await _count(session_factory, User) == 0
     _returned(await _go_on(browser, url, await _by_google(browser, url, "ada@gmail.com"), "other+&lt;b&gt;@gmail.com"))
-    assert (await browser.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400  # once
+    assert (await browser.post("/signin/google/continue", data=_agreed(url, r))).status_code == 400  # once
+
+
+async def test_continue_means_the_person_the_page_named(browser, session_factory, google):
+    """Two tabs of one sign-in can come back as two different Google accounts."""
+    url = await _open_from_app(browser)
+    google.update({"sub": "g-first", "email": "first@gmail.com", "email_verified": True})
+    first = await _by_google(browser, url, "ada@gmail.com")
+    google.update({"sub": "g-second", "email": "second@gmail.com"})
+    second = await _by_google(browser, url, "ada@gmail.com")
+    assert (await browser.post("/signin/google/continue", data=_agreed(url, first))).status_code == 400
+    assert await _count(session_factory, User) == 0
+    _returned(await browser.post("/signin/google/continue", data=_agreed(url, second)))
+
+
+async def test_continue_checks_again_that_google_is_enough(browser, session_factory, google):
+    """Someone known only by their Google id, whose link was removed while the page waited."""
+    await _person(session_factory, "old@example.org", google="g-1")
+    google.update({"sub": "g-1", "email": "new@outlook.com", "email_verified": True})
+    url = await _open_from_app(browser)
+    r = await _by_google(browser, url, "ada@gmail.com")
+    async with session_factory() as s:
+        await s.execute(delete(ExternalIdentity))
+        await s.commit()
+    assert (await browser.post("/signin/google/continue", data=_agreed(url, r))).status_code == 400
+    assert await _count(session_factory, User) == 1
 
 
 async def test_after_a_google_address_changes(browser, session_factory, settings, google, codes):

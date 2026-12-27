@@ -242,25 +242,31 @@ class AccountSignInService:
                 )
         except Exception as exc:  # noqa: BLE001 - any failure at Google's end leads to the same offer
             logger.warning("google sign-in failed: %s", type(exc).__name__)
-        # A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for.
-        if info is None or not (info.email and info.email_verified or await self._known_to_google(info.sub)):
+        who = info and {"sub": info.sub, "email": info.email, "name": info.name, "email_verified": info.email_verified}
+        if not who or not await self._google_is_enough(who):
             request["google_failed"] = True
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
-        who = {"sub": info.sub, "email": info.email, "name": info.name, "email_verified": info.email_verified}
         if normalize_email(info.email or "") != normalize_email(request["email"]):
-            request["google"] = who
+            request["google"] = {**who, "shown": _hash(who["sub"])}
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
         return request_id, request, await self._finish_from_google(request_id, who)
 
-    async def go_on_as_google_says(self, request_id: str, request: dict) -> str:
-        """They typed one address, Google came back with another, and they have now said that is fine."""
-        if not request.get("google"):
+    async def go_on_as_google_says(self, request_id: str, request: dict, shown: str) -> str:
+        """They typed one address, Google came back with another, and they have now said that is fine. `shown` tells
+        which one the page named: another tab may have come back with yet another since."""
+        if not request.get("google") or not hmac.compare_digest(shown.encode(), request["google"]["shown"].encode()):
             raise SignInError(RUN_OUT, code="request_invalid")
         return await self._finish_from_google(request_id, request["google"])
 
+    async def _google_is_enough(self, who: dict) -> bool:
+        """A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for."""
+        return bool(who["email"] and who["email_verified"]) or await self._known_to_google(who["sub"])
+
     async def _finish_from_google(self, request_id: str, who: dict) -> str:
+        if not await self._google_is_enough(who):  # no longer: they may have taken minutes to press Continue
+            raise SignInError(RUN_OUT, code="request_invalid")
         user = await self._person(
             lambda links: links.find_or_create_user(
                 ExternalProvider.GOOGLE, who["sub"], who["email"], who["name"], who["email_verified"]
