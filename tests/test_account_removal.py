@@ -502,7 +502,7 @@ async def _change_scope(e, scenario):
         elif scenario == "unverified_email":
             user.is_verified = False
         elif scenario == "identity_ambiguous":
-            session.add(ExternalIdentity(user_id=t["user_id"], provider=ExternalProvider.GOOGLE, provider_user_id="google-312", email=t["email"]))
+            session.add(ExternalIdentity(user_id=t["user_id"], provider=ExternalProvider.ENTRA_EXTERNAL, provider_user_id="not-an-entra-id", email=t["email"]))
         elif scenario == "application":
             session.add(Application(org_id=t["org_id"], name="unattributed", client_id="app_312", secret_hash="hash"))
         elif scenario in ("paid_plan", "billing_ambiguous", "orphan_subscription", "subscription_product"):
@@ -1747,3 +1747,45 @@ def _mutation(e, patch, name):
         for target, event, listener in reversed(listeners):
             sa.event.remove(target, event, listener)
 
+
+
+@pytest.mark.parametrize("link", ["google", None])
+@pytest.mark.parametrize("left_in_entra", [False, True])
+async def test_a_person_with_no_entra_link_can_be_removed(removal_env, link, left_in_entra):
+    """They came in with Google, or with an emailed code. Entra is asked by address, never about a Google id."""
+    e = removal_env
+    await e.reset()
+    if not left_in_entra:
+        e.graph.objects.clear()
+    if link:
+        async with e.sessions() as session:
+            session.add(ExternalIdentity(user_id=uuid.UUID(e.target["user_id"]), provider=ExternalProvider.GOOGLE,
+                                         provider_user_id="google-1", email=e.target["email"]))
+            await session.commit()
+    operation = _expect(await e.preview(), 201)["operation_id"]
+    done = _expect(await e.execute(operation), 200)
+    assert done["steps"]["entra_delete"]["outcome"] == "confirmed_absent" and done["next"] == "product_erase"
+    assert len(e.graph.mutations) == (2 if left_in_entra else 0)
+    async with e.sessions() as session:
+        assert await session.get(User, uuid.UUID(e.target["user_id"])) is None
+        assert (await session.execute(sa.select(ExternalIdentity))).scalars().all() == []
+
+
+async def test_removal_locks_the_person_before_the_workspace(removal_env, monkeypatch):
+    """The order at TokenService.lock_user: the other way round, a sign-in and a removal can block each other."""
+    from app.services.removal_service import RemovalService
+
+    e, seen = removal_env, []
+    await e.reset()
+    real = RemovalService._rows
+
+    async def rows(self, model, predicate):
+        seen.append(model)
+        return await real(self, model, predicate)
+
+    monkeypatch.setattr(RemovalService, "_rows", rows)
+    operation = _expect(await e.preview(), 201)["operation_id"]
+    seen.clear()
+    _expect(await e.execute(operation), 200)
+    first = [m for m in seen if m in (User, Organization)]
+    assert first and first == [User, Organization] * (len(first) // 2)

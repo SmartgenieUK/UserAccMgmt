@@ -57,7 +57,8 @@ class BaseOAuthProvider:
         self.settings = settings
 
     async def authorization_url(
-        self, state: str, redirect_uri: str, code_challenge: str | None, domain_hint: str | None = None
+        self, state: str, redirect_uri: str, code_challenge: str | None, domain_hint: str | None = None,
+        login_hint: str | None = None,
     ) -> str:
         client = AsyncOAuth2Client(
             client_id=self.client_id,
@@ -69,6 +70,8 @@ class BaseOAuthProvider:
             extra = {"code_challenge": code_challenge, "code_challenge_method": "S256"}
         if domain_hint:  # standard OAuth parameter; the caller has already allow-listed it
             extra["domain_hint"] = domain_hint
+        if login_hint:
+            extra["login_hint"] = login_hint
         url, _ = client.create_authorization_url(self.authorization_endpoint, state=state, **extra)
         await client.aclose()
         return url
@@ -98,11 +101,15 @@ class BaseOAuthProvider:
         return OAuthUserInfo(
             sub=str(data.get("sub") or data.get("id")),
             email=data.get("email") if isinstance(data.get("email"), str) and data.get("email") else None,
-            email_verified=data.get("email_verified") is True,
+            email_verified=self.vouches_for(data),
             name=name,
             picture=data.get("picture"),
             **hints,
         )
+
+    def vouches_for(self, data: dict) -> bool:
+        """Whether the provider's word is enough to say this person owns the address; if not, we email a code."""
+        return data.get("email_verified") is True
 
     @property
     def client_id(self) -> str:
@@ -111,6 +118,9 @@ class BaseOAuthProvider:
     @property
     def client_secret(self) -> str:
         raise NotImplementedError
+
+
+GOOGLE_MAIL_DOMAINS = ("gmail.com", "googlemail.com")
 
 
 class GoogleProvider(BaseOAuthProvider):
@@ -127,6 +137,13 @@ class GoogleProvider(BaseOAuthProvider):
     @property
     def client_secret(self) -> str:
         return self.settings.GOOGLE_CLIENT_SECRET or ""
+
+    def vouches_for(self, data: dict) -> bool:
+        """Google runs Gmail and its customers' own domains (`hd`). A Google account can also be made on any other
+        address, and may outlive its owner's hold on that mailbox, so there Google's word is not enough."""
+        hosted = isinstance(data.get("hd"), str) and data["hd"]
+        gmail = str(data.get("email")).lower().rpartition("@")[2] in GOOGLE_MAIL_DOMAINS
+        return super().vouches_for(data) and bool(hosted or gmail)
 
 
 class MicrosoftProvider(BaseOAuthProvider):

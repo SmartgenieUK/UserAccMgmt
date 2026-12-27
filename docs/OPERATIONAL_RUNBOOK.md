@@ -152,6 +152,7 @@ Symptoms:
 
 - `/api/v1/ready` answers 503, while `/api/v1/health` still answers 200. Azure's own probes only check that the port is open, so Azure shows the app as healthy
 - sign-in, sign-up, emailed codes, app credentials, and changing a password or email answer 503 `temporarily_unavailable`
+- workspace invitations are refused too, because their limits cannot be counted
 - renewals, account and billing pages keep working, and the overall request limit is counted in memory; if Redis hangs rather than refuses, that count gives up after about a quarter of a second, and requests arriving in the 5 seconds after a failure skip Redis. Sign-in and codes wait up to 2 seconds for each Redis step before their 503
 - the log shows `redis unavailable`
 - do not restart the app or start a new revision: neither can start until Redis is back, and there is only one replica
@@ -177,6 +178,25 @@ Checks:
 3. Provider client secret expiry/revocation.
 4. Entra app permissions/consent state.
 
+### 6.5 Our Own Sign-In Page
+
+On only while `ACCOUNT_ISSUER` is set. To switch it off, remove that setting; people keep their accounts.
+
+Settings: `ACCOUNT_ISSUER` (the page's https address, not the same as `JWT_ISSUER`), `ACCOUNT_RESOURCE` (the product
+address app tokens are for), `ACCOUNT_CLIENTS` (JSON: app id to its one return address), `ACCOUNT_PORTAL_REDIRECT_URI`,
+`ACCOUNT_PRODUCT_NAME`, `ACCOUNT_TERMS_URL` and `ACCOUNT_SUPPORT_EMAIL` (shown on the page; the service does not start
+without them), `ACCOUNT_GOOGLE_CLIENT_ID` and `ACCOUNT_GOOGLE_CLIENT_SECRET` (the page's own Google client, so Google can
+show the product's name; without them it uses `GOOGLE_CLIENT_ID`),
+`ACCOUNT_CODE_FALLBACK` (offer a code when Google fails; default true), `RATE_LIMIT_EMAILS_PER_MINUTE` and
+`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes and invitations sent, required while the page is on; keep them under the email service's own limits).
+That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
+
+- Google came back as someone other than the address typed: the page says who, and goes on only when they agree.
+- Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.
+- Everyone gets "too many tries": the caps on all sending are used up. They reopen by themselves.
+- Going back to an earlier version is safe with the database left as it is. That version refuses app refresh tokens,
+  so people using an app sign in again only if it stays.
+
 ## 7. Data Operations
 
 ### 7.1 Verify Account Persistence
@@ -184,6 +204,136 @@ Checks:
 ```bash
 docker compose exec -T db psql -U authuser -d authdb -c "SELECT email,is_verified,created_at FROM users ORDER BY created_at DESC LIMIT 20;"
 ```
+
+### 7.1a Change a Person's Address by Hand
+
+For someone who can no longer use the mailbox we have on record, or is about to lose it. This hands over the key to an
+account, so two people agree on it, and it gets a ticket. **An email we receive proves nothing:** sender addresses can be
+faked. So can a name, a story, a screenshot or an invoice. Never do this for an account in `PLATFORM_OPERATOR_USER_IDS`:
+it would hand over admin rights.
+
+**A. Prove it.** Nothing is locked or changed yet.
+
+1. Look at the account, and at whether the new address has one too. Addresses in lower case:
+
+```sql
+SELECT id, email, is_active FROM users WHERE normalized_email IN (:'old', :'new');
+SELECT id, provider, email, created_at FROM external_identities WHERE user_id = :'id';
+SELECT o.name, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id JOIN organizations o ON o.id = m.org_id
+ WHERE m.org_id IN (SELECT org_id FROM memberships WHERE user_id = :'id');
+SELECT email, role, expires_at FROM invitations
+ WHERE accepted_at IS NULL AND org_id IN (SELECT org_id FROM memberships WHERE user_id = :'id');
+SELECT name, client_id, is_active FROM applications WHERE org_id IN (SELECT org_id FROM memberships WHERE user_id = :'id');
+```
+
+   If the account is switched off, stop and find out why first.
+2. Send a fresh random word to the address on record and another to the new address, in new mails, not replies. Each mail
+   says: "Someone asked to move an account to another address. If that was not you, tell us, and give this word to nobody."
+   They must give you back **both** words.
+3. If the old mailbox is already gone, the word from the **new** address is still needed, and a Google sign-in can stand in
+   for the other one, only if all of this is true. Otherwise refuse, and do not switch the account off either:
+   whoever asks has proved nothing.
+   - The account has exactly one Google link, made well before the trouble began.
+   - That link has an address on record, and it is not the old address, nor at the same work domain: whoever has the mailbox
+     now may have that Google account too.
+   - They sign in with Google at a moment you agree, and it shows here with `"via": "google"`. Only our own sign-in
+     page records that, so until it is live this way cannot be used. A sign-in by emailed code proves only that someone has
+     the old mailbox.
+   - Straight after that sign-in there is still only that one link. A new one means they came in with another Google
+     account, perhaps the old work one, which found the account by the old address. That proves nothing: refuse.
+
+```sql
+SELECT created_at, action, metadata FROM audit_events WHERE user_id = :'id' ORDER BY created_at DESC LIMIT 5;
+SELECT id, provider, email, created_at FROM external_identities WHERE user_id = :'id';
+```
+
+4. Tell the old address what will change and how to object. If it still works, wait a day. If they pay, also tell them by a
+   route that is not that mailbox: whoever controls it can hide the mail.
+5. Have them confirm every member, open invitation and application from step 1. One they do not know may be an intruder's
+   way back in: stop and investigate.
+
+**B. Change it.** The account is locked from `BEGIN` to `COMMIT`, so have everything ready and take under a minute.
+First tell the person that they cannot sign in for about half an hour.
+
+6. Paste this. **Read the answer:** if it is not `UPDATE 1`, type `ROLLBACK;` and stop.
+
+```sql
+SET idle_in_transaction_session_timeout = '2min';
+BEGIN;
+UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, is_active = false, updated_at = now()
+ WHERE id = :'id' AND normalized_email = :'old' AND is_active;
+```
+
+7. Close every other way in. The account stays switched off until step 9, so nothing begun earlier can finish. A work
+   Google or Microsoft account usually goes with the mailbox, so every link goes, except the one they proved in step 3 (`:kept`; if there is none, `00000000-0000-0000-0000-000000000000`):
+
+```sql
+DELETE FROM external_identities WHERE user_id = :'id' AND id <> :'kept';
+DELETE FROM credentials WHERE user_id = :'id';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
+INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'id', 'email_changed',
+  jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
+```
+
+8. Run this. It must show the **new** address. Then type `COMMIT;`, which must answer `COMMIT` with no warning.
+
+```sql
+SELECT email FROM users WHERE id = :'id';
+```
+
+   If `COMMIT;` answers `ROLLBACK`, or you saw a warning or anything about a lost connection, assume nothing: after two
+   minutes the change is undone, and what you paste next may run on its own. Start again from step 1.
+
+**C. Check it.**
+
+9. **After 25 minutes**, when every code and every portal access from before has run out, look again as in step 1. If the
+   address, the links, the members, the invitations or the applications are not as you left them, leave the account off
+   and investigate. The same if this does not say 0, because it means that someone set a password meanwhile:
+
+```sql
+SELECT count(*) FROM credentials WHERE user_id = :'id';
+```
+
+   Otherwise switch the account on. The first `UPDATE` must answer `UPDATE 1`, or type `ROLLBACK;` and investigate. Then
+   type `COMMIT;`, which must answer `COMMIT` with no warning.
+
+```sql
+SET idle_in_transaction_session_timeout = '2min';
+BEGIN;
+UPDATE users SET is_active = true, updated_at = now() WHERE id = :'id' AND normalized_email = :'new';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
+```
+
+10. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a
+    code. Access already open can last up to an hour.
+
+**The new address already has an account.** Usually it is a second, free one they opened by mistake. Never join two
+accounts. Only if they proved the new address in step 2, look at that account:
+
+```sql
+SELECT o.name, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id JOIN organizations o ON o.id = m.org_id
+ WHERE m.org_id IN (SELECT org_id FROM memberships WHERE user_id = :'second_id');
+SELECT product, status, source, current_period_end FROM subscriptions
+ WHERE org_id IN (SELECT org_id FROM memberships WHERE user_id = :'second_id');
+```
+
+If it has a paid plan, other members or anything they want to keep, stop. Otherwise free its address just before step 6. The
+`UPDATE users` must say `UPDATE 1`, or type `ROLLBACK;`. Then type `COMMIT;`, which must answer `COMMIT`
+with no warning.
+
+```sql
+SET idle_in_transaction_session_timeout = '2min';
+BEGIN;
+UPDATE users SET email = 'freed-' || id || '@invalid', normalized_email = 'freed-' || id || '@invalid', is_active = false
+ WHERE normalized_email = :'new' AND id = :'second_id';
+DELETE FROM external_identities WHERE user_id = :'second_id';
+DELETE FROM credentials WHERE user_id = :'second_id';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'second_id';
+INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'second_id', 'account_freed',
+  jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
+```
+
+Google needs no step of its own: their next Google sign-in at the new address finds the first account by that address.
 
 ### 7.2 Backup Strategy (Azure PostgreSQL)
 
@@ -225,7 +375,8 @@ Process:
 Important:
 
 - Under `HS256`, rotating `SECRET_KEY` invalidates existing JWT sessions.
-- Under `RS256`, `SECRET_KEY` only backs CSRF (cookie mode); the signing key is `JWT_PRIVATE_KEY_PEM`.
+- Under `RS256`, `SECRET_KEY` backs CSRF (cookie mode) and the apps' refresh tokens, so rotating it signs out every app;
+  the signing key is `JWT_PRIVATE_KEY_PEM`.
 - Schedule user-impacting rotations in maintenance windows.
 
 Signing-key rotation (`RS256`):
@@ -234,8 +385,8 @@ Signing-key rotation (`RS256`):
 2. Move the current public key to `JWT_PREVIOUS_PUBLIC_KEY_PEM` and its kid to `JWT_PREVIOUS_KID`.
 3. Set `JWT_PRIVATE_KEY_PEM` to the new key and bump `JWT_KID` (e.g. `uam-2`).
 4. Restart the revision. `/.well-known/jwks.json` now lists both kids; tokens minted before the restart
-   verify until they expire (15 minutes).
-5. After the access-token TTL has elapsed, clear the `JWT_PREVIOUS_*` values and restart once more.
+   verify until they expire (15 minutes for the portal, 60 for apps).
+5. After 60 minutes, clear the `JWT_PREVIOUS_*` values and restart once more.
 
 ## 9. Security Operations
 

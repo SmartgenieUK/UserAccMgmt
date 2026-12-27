@@ -14,12 +14,11 @@ from app.core.exceptions import AuthError, ConflictError
 from app.core.plugins import PluginRegistry
 from app.models import ExternalIdentity, Membership, User
 from app.models.enums import ExternalProvider
-from app.security.permissions import resolve_scopes
 from app.services.audit_service import AuditService
 from app.services.email_service import EmailService
 from app.services.identity_link_service import IdentityLinkService
 from app.services.oauth_providers import OAuthUserInfo, profile_hint
-from app.services.rate_limit_service import RateLimiter, count_hit
+from app.services.rate_limit_service import count_hit, limit_emails
 from app.services.token_service import TokenService
 from app.utils.security import generate_pkce_pair, normalize_email
 
@@ -168,11 +167,7 @@ class OAuthService:
     async def _start_verification(self, provider_name: str, user_info: OAuthUserInfo) -> VerificationRequired:
         if not self.redis:
             raise AuthError("Email verification unavailable", code="otp_unavailable")
-        await RateLimiter(self.redis).hit(
-            f"email_recipient:{normalize_email(user_info.email)}",
-            self.settings.RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR,
-            3600,
-        )
+        await limit_emails(self.redis, self.settings, normalize_email(user_info.email))
         pending_id = secrets.token_urlsafe(32)
         otp = self.email_service.generate_otp()
         pending = {
@@ -246,15 +241,7 @@ class OAuthService:
             )
 
         membership = await self._get_primary_membership(user)
-        scopes = resolve_scopes(membership.role)
-        access_token, expires_in = await self.token_service.create_access_token(
-            user_id=str(user.id),
-            email=user.email,
-            role=membership.role.value,
-            org_id=str(membership.org_id),
-            scopes=scopes,
-        )
-        refresh_token = await self.token_service.create_refresh_token(str(user.id), None, None)
+        access_token, refresh_token, expires_in = await self.token_service.create_pair(user, membership)
         # Save the user, the provider link and the refresh token before the tokens go out, as login/register
         # do: get_session closes without committing (CR-208 certification round 2, R2-F1).
         await self.session.commit()

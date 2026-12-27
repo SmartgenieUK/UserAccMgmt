@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.db.redis import get_redis
 from app.db.session import get_session
 from app.schemas.org import OrganizationCreate, OrganizationRead, InviteRequest, InviteResponse, InvitationAcceptRequest
 from app.schemas.common import MessageResponse
@@ -45,6 +46,7 @@ async def list_orgs(
 async def invite_to_org(
     org_id: str,
     data: InviteRequest,
+    request: Request,
     current_user=Depends(get_current_user),
     membership=Depends(get_current_membership),
     session: AsyncSession = Depends(get_session),
@@ -53,7 +55,7 @@ async def invite_to_org(
 ):
     if str(membership.org_id) != org_id or membership.role != Role.ADMIN:
         return InviteResponse(message="Admin role required")
-    service = OrgService(session, settings, EmailService(settings))
+    service = OrgService(session, settings, EmailService(settings), get_redis(request))
     await service.invite(org_id, str(current_user.id), data.email, Role(data.role))
     await session.commit()
     return InviteResponse(message="Invitation sent")

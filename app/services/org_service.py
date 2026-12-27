@@ -11,7 +11,8 @@ from app.core.exceptions import ConflictError, ValidationError
 from app.models import Organization, Membership, Invitation, Role
 from app.security.hashing import hash_token, verify_token
 from app.services.email_service import EmailService
-from app.utils.security import split_token
+from app.services.rate_limit_service import limit_emails
+from app.utils.security import normalize_email, split_token
 from app.utils.time import utcnow
 from app.utils.validation import slugify
 
@@ -30,10 +31,11 @@ async def available_slug(session: AsyncSession, name: str) -> str:
 
 
 class OrgService:
-    def __init__(self, session: AsyncSession, settings: Settings, email_service: EmailService):
+    def __init__(self, session: AsyncSession, settings: Settings, email_service: EmailService, redis=None):
         self.session = session
         self.settings = settings
         self.email_service = email_service
+        self.redis = redis
 
     async def create_org(self, user_id: str, name: str, slug: str | None) -> Organization:
         slug_value = slugify(slug or name)
@@ -53,6 +55,7 @@ class OrgService:
         return list(result.scalars().all())
 
     async def invite(self, org_id: str, inviter_user_id: str, email: str, role: Role) -> None:
+        await limit_emails(self.redis, self.settings, normalize_email(email), invitation=True)
         secret = secrets.token_urlsafe(32)
         token_hash = hash_token(secret)
         expires_at = utcnow() + timedelta(days=7)

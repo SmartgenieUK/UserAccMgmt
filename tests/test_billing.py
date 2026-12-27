@@ -2193,7 +2193,7 @@ def test_tester_w6_setting_and_migration():
     cfg = Config(str(B184_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(B184_ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["20261218_000010"], "omit-redemption-migration"
+    assert script.get_heads() == ["20261227_000011"], "omit-redemption-migration"
     assert script.get_revision("20261218_000010").down_revision == "20261207_000009"
     assert script.get_revision("20261113_000007").down_revision == "20261021_000006"
     model = _tester_model()

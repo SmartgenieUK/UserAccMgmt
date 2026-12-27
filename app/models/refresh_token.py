@@ -20,6 +20,10 @@ class RefreshToken(Base):
     last_used_at: Mapped = mapped_column(TZ_DATETIME, nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Set only on an app's token: which app, and the one address its access tokens are good for. Unset = the portal.
+    client_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    rotated_at: Mapped = mapped_column(TZ_DATETIME, nullable=True)  # when an app swapped it for the next one
 
     user = relationship("User", back_populates="refresh_tokens")
 

@@ -14,7 +14,7 @@ from sqlalchemy import func, select, update
 
 from app.models import Credential, ExternalIdentity, Membership, Organization, RefreshToken, Role, User
 from app.models.enums import ExternalProvider
-from app.security.hashing import hash_password
+from app.security.hashing import hash_password, verify_password
 from app.services import oauth_providers
 from app.services.identity_link_service import IdentityLinkService
 from app.utils.time import utcnow
@@ -27,7 +27,7 @@ SUB = "google-sub-1"
 @pytest.fixture()
 def provider(monkeypatch):
     """The provider's HTTP client is faked; UAM's own parsing and routes are real."""
-    answer = {"sub": SUB, "email": EMAIL, "email_verified": True}
+    answer = {"sub": SUB, "email": EMAIL, "email_verified": True, "hd": EMAIL.partition("@")[2]}
 
     class Resp:
         def raise_for_status(self):
@@ -202,3 +202,102 @@ async def test_a_live_token_with_an_oversized_secret_is_a_401(fresh_client, pers
 async def test_an_oversized_password_is_a_wrong_password(fresh_client, person):
     r = await _login(fresh_client, password="x" * 5000)
     assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_credentials")
+
+
+@pytest.mark.parametrize("what", ["password", "disabled"])
+@pytest.mark.parametrize("way", ["sign in", "change password"])
+async def test_a_password_checked_just_before_a_reset_is_no_use_after_it(fresh_client, session_factory, person, monkeypatch, way, what):
+    """The reset, or the switch-off, finishes between the password check and the lock."""
+    from app.services.token_service import TokenService
+
+    access = (await _login(fresh_client)).json()["access_token"]
+    real, calls = TokenService.lock_user, []
+
+    async def lock_user(self, user_id):
+        if not calls:
+            calls.append(1)
+            async with session_factory() as other:
+                if what == "password":
+                    await other.execute(update(Credential).values(password_hash="set by the reset"))
+                else:
+                    await other.execute(update(User).values(is_active=False))
+                await other.commit()
+        return await real(self, user_id)
+
+    monkeypatch.setattr(TokenService, "lock_user", lock_user)
+    if way == "sign in":
+        r = await _login(fresh_client)
+    else:
+        r = await fresh_client.post("/api/v1/change-password", json={"current_password": PASSWORD, "new_password": "AnotherPass1!"},
+                                    headers={"Authorization": f"Bearer {access}"})
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_credentials" if way == "sign in" else "invalid_password")
+    async with session_factory() as s:
+        stored = await s.scalar(select(Credential.password_hash))
+        assert (stored == "set by the reset") is (what == "password")
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "reset", "change", "switched off", "no password left"])
+async def test_an_address_change_under_way_ends_with_a_new_password(fresh_client, session_factory, person, monkeypatch, meanwhile):
+    """The same rule as for a sign-in under way."""
+    from app.services.email_service import EmailService
+
+    sent = {}
+
+    async def mail(self, to, otp):
+        sent[to] = otp
+
+    monkeypatch.setattr(EmailService, "send_email_change_email", mail)
+    monkeypatch.setattr(EmailService, "send_password_reset_email", mail)
+    api, new = "/api/v1", "new-address@example.com"
+    login = (await fresh_client.post(f"{api}/login", json={"email": EMAIL, "password": PASSWORD})).json()
+    headers = {"Authorization": f"Bearer {login['access_token']}"}
+    r = await fresh_client.post(f"{api}/change-email/request", headers=headers, json={"new_email": new, "current_password": PASSWORD})
+    assert r.status_code == 200, r.text
+    if meanwhile == "reset":
+        await fresh_client.post(f"{api}/password-reset/request", json={"email": EMAIL})
+        r = await fresh_client.post(f"{api}/password-reset/confirm", json={"email": EMAIL, "otp": sent[EMAIL], "new_password": "AnotherPass1!"})
+    elif meanwhile == "change":
+        r = await fresh_client.post(f"{api}/change-password", headers=headers,
+                                    json={"current_password": PASSWORD, "new_password": "AnotherPass1!"})
+    elif meanwhile == "switched off":
+        await _set(session_factory, User, person["user"], False)
+    elif meanwhile == "no password left":
+        async with session_factory() as s:
+            await s.delete((await s.execute(select(Credential))).scalar_one())
+            await s.commit()
+    assert r.status_code == 200, r.text
+    r = await fresh_client.post(f"{api}/change-email/confirm", json={"new_email": new, "otp": sent[new]})
+    async with session_factory() as s:
+        address = await s.scalar(select(User.email).where(User.id == person["user"]))
+    if meanwhile == "nothing":
+        assert r.status_code == 200 and address == new
+    else:
+        assert address == EMAIL
+        assert r.status_code == 422 and r.json()["error"]["code"] == "email_change_invalid"
+
+
+@pytest.mark.parametrize("meanwhile", [{"normalized_email": "new-address@example.com"}, {"is_active": False}], ids=["moved", "switched off"])
+async def test_a_reset_code_is_for_the_address_it_was_sent_to(fresh_client, session_factory, person, monkeypatch, meanwhile):
+    """The person is looked at again once locked: the account may have changed while the new password was being hashed."""
+    from app.services.email_service import EmailService
+    from app.services.token_service import TokenService
+
+    sent, real = {}, TokenService.lock_user
+
+    async def mail(self, to, otp):
+        sent[to] = otp
+
+    async def changed_meanwhile(self, user_id, **kwargs):
+        async with session_factory() as s:
+            await s.execute(update(User).where(User.id == user_id).values(**meanwhile))
+            await s.commit()
+        return await real(self, user_id, **kwargs)
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", mail)
+    await fresh_client.post("/api/v1/password-reset/request", json={"email": EMAIL})
+    monkeypatch.setattr(TokenService, "lock_user", changed_meanwhile)
+    r = await fresh_client.post("/api/v1/password-reset/confirm", json={"email": EMAIL, "otp": sent[EMAIL], "new_password": "AnotherPass1!"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "user_not_found"
+    async with session_factory() as s:
+        credential = (await s.execute(select(Credential))).scalar_one()
+        assert verify_password(PASSWORD, credential.password_hash)

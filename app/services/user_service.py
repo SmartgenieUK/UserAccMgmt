@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.exceptions import ValidationError
 from app.models import User
+from app.services.token_service import TokenService
 from app.utils.profile_schema import ProfileSchemaRegistry
 
 # BRIEF-183: the replacement fields are ordered so refusals are deterministic.
@@ -139,3 +140,4 @@ class UserService:
 
     async def deactivate_user(self, user: User) -> None:
         user.is_active = False
+        await TokenService(self.session, self.settings).revoke_all_tokens_for_user(str(user.id))

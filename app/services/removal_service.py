@@ -83,7 +83,8 @@ class RemovalService:
             await self.session.execute(text("BEGIN IMMEDIATE"))
 
     async def _rows(self, model, predicate):
-        return list((await self.session.execute(select(model).where(predicate).with_for_update()
+        # The person is locked as TokenService.lock_user does, which also gives the order to keep.
+        return list((await self.session.execute(select(model).where(predicate).with_for_update(key_share=model is User)
                     .execution_options(populate_existing=True))).scalars().all())
 
     async def _operation(self, operation_id):
@@ -118,8 +119,8 @@ class RemovalService:
         return {"product": product, "accounts": accounts}
 
     async def _scope(self, user_id, org_id):
-        orgs = await self._rows(Organization, Organization.id == org_id)
         users = await self._rows(User, User.id == user_id)
+        orgs = await self._rows(Organization, Organization.id == org_id)
         if len(orgs) != 1 or len(users) != 1:
             raise RemovalRefusal("target_changed")
         user, org = users[0], orgs[0]
@@ -152,8 +153,6 @@ class RemovalService:
             raise RemovalRefusal("product_ambiguous")
         if products != {product} or apps:
             raise RemovalRefusal("other_product")
-        if any(link.provider != ExternalProvider.ENTRA_EXTERNAL for link in links):
-            raise RemovalRefusal("identity_ambiguous")
         entitlement = await self.entitlements.resolve(str(org.id), product)
         if entitlement.tier != "lite":
             raise RemovalRefusal("paid_plan")
@@ -163,6 +162,8 @@ class RemovalService:
             raise RemovalRefusal("stripe_customer_exists")
 
     async def _discover(self, user, links):
+        # Google and Microsoft links are only rows of ours, deleted with the person. Entra is asked about its own ids.
+        links = [link for link in links if link.provider == ExternalProvider.ENTRA_EXTERNAL]
         if links and self.settings.REMOVAL_GRAPH_TENANT_ID != self.settings.ENTRA_TENANT_ID:
             raise RemovalRefusal("identity_ambiguous")
         try:

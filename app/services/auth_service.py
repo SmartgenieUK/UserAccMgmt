@@ -5,6 +5,7 @@ import hmac
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import NoReturn
 
 from redis.exceptions import RedisError
@@ -25,7 +26,7 @@ from app.services.oauth_service import MAX_VERIFY_ATTEMPTS
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
 from app.services.org_service import available_slug
-from app.services.rate_limit_service import RateLimiter, count_hit
+from app.services.rate_limit_service import count_hit, limit_emails
 
 logger = logging.getLogger("app.auth")
 
@@ -57,7 +58,7 @@ class AuthService:
 
         await self.hooks.run_email_domain_checks(email)
         await self.hooks.run_password_policy(password)
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
 
         user = User(
             email=email,
@@ -93,7 +94,7 @@ class AuthService:
         user = result.scalar_one_or_none()
         if not user or user.is_verified:
             return  # Silent return to avoid user enumeration
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         await self._store_otp(normalized, otp, "email_verify")
         await self.session.commit()
@@ -130,6 +131,8 @@ class AuthService:
             await self._refuse_password(locks, normalized, str(user.id))
 
         await self._clear_password_tries(normalized, address)
+        if not await self._lock_if_password_is_still(user, credential.password_hash):
+            raise AuthError("Invalid credentials", code="invalid_credentials")
         credential.last_login_at = utcnow()
 
         membership = await self._resolve_membership(user.id, org_id)
@@ -178,7 +181,7 @@ class AuthService:
         user = result.scalar_one_or_none()
         if not user:
             return
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         await self._store_otp(normalized, otp, "password_reset")
         await self.session.commit()
@@ -193,11 +196,16 @@ class AuthService:
         if not user:
             raise ValidationError("User not found", code="user_not_found")
         password_hash = hash_password(new_password)
+        # Locked before the change is timed: a sign-in under way is refused only if it is older than the change.
+        user = await self.token_service.lock_user(user.id)
+        # The code proves this address only, so not if the account moved to another meanwhile, and not for a disabled person.
+        if not user or not user.is_active or user.normalized_email != normalized:
+            raise ValidationError("User not found", code="user_not_found")
         if user.credential:
             user.credential.password_hash = password_hash
             user.credential.password_changed_at = utcnow()
         else:  # an Entra-only account: the emailed code proves the address, as for any reset, so set a first password
-            user.credential = Credential(user_id=user.id, password_hash=password_hash)
+            user.credential = Credential(user_id=user.id, password_hash=password_hash, password_changed_at=utcnow())
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_reset", user_id=str(user.id))
         await self.session.commit()
@@ -206,13 +214,17 @@ class AuthService:
     async def change_password(self, user: User, current_password: str, new_password: str, address: str) -> None:
         await self._check_current_password(user, current_password, address)
         await self.hooks.run_password_policy(new_password)
-        user.credential.password_hash = hash_password(new_password)
+        checked, password_hash = user.credential.password_hash, hash_password(new_password)
+        if not await self._lock_if_password_is_still(user, checked):
+            raise AuthError("Invalid current password", code="invalid_password")
+        user.credential.password_hash = password_hash
         user.credential.password_changed_at = utcnow()
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_changed", user_id=str(user.id))
         await self.session.commit()
 
     async def request_email_change(self, user: User, new_email: str, current_password: str, address: str) -> None:
+        asked = utcnow()  # before the password is checked, so that a new password set meanwhile counts as later
         await self._check_current_password(user, current_password, address)
         normalized = normalize_email(new_email)
         existing = await self.session.execute(select(User).where(User.normalized_email == normalized))
@@ -220,10 +232,10 @@ class AuthService:
             raise ConflictError("Email already in use", code="email_exists")
 
         await self.hooks.run_email_domain_checks(new_email)
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         # Store OTP keyed by new email, with user_id in the value for lookup
-        await self._store_otp(normalized, otp, "email_change", extra={"user_id": str(user.id), "new_email": new_email})
+        await self._store_otp(normalized, otp, "email_change", extra={"user_id": str(user.id), "asked": asked.isoformat()})
         await self.session.commit()
         await self.email_service.send_email_change_email(new_email, otp)
 
@@ -231,11 +243,14 @@ class AuthService:
         normalized = normalize_email(new_email)
         data = await self._verify_otp(normalized, otp, "email_change", return_data=True)
         user_id = data.get("user_id") if data else None
-        if not user_id:
+        if not user_id or not data.get("asked"):  # a code from a version before this one has no time: ask again
             raise ValidationError("Invalid email change token", code="email_change_invalid")
-        user = await self.session.get(User, user_id)
-        if not user:
-            raise ValidationError("User not found", code="user_not_found")
+        user = await self.token_service.lock_user(uuid.UUID(user_id), new_address=True)
+        credential = user and await self.session.scalar(select(Credential).where(Credential.user_id == user.id))
+        changed = credential and credential.password_changed_at
+        # Like every sign-in, it ends when the password is set or changed, or the person is switched off.
+        if not credential or not user.is_active or changed and changed >= datetime.fromisoformat(data["asked"]):
+            raise ValidationError("Invalid email change token", code="email_change_invalid")
         user.email = new_email
         user.normalized_email = normalized
         user.is_verified = True
@@ -312,6 +327,13 @@ class AuthService:
         await self.session.commit()
         raise AuthError(detail, code=code)
 
+    async def _lock_if_password_is_still(self, user: User, checked_hash: str) -> bool:
+        """False if a reset, or a switch-off, finished after the password was checked. The person is locked before
+        anything about them is changed, here and everywhere else: in another order, two requests can block each other."""
+        locked = await self.token_service.lock_user(user.id)
+        now = await self.session.scalar(select(Credential.password_hash).where(Credential.user_id == user.id))
+        return locked is not None and locked.is_active and now == checked_hash
+
     async def _check_current_password(self, user: User, password: str, address: str) -> None:
         """A signed-in person's password, counted with sign-in tries, so a stolen login cannot be used to guess it."""
         if not user.credential:  # made through Entra, Microsoft or Google: there is no password to check
@@ -354,17 +376,6 @@ class AuthService:
             raise ValidationError("Invalid or expired code", code="otp_invalid")
         if return_data:
             return data
-
-    async def _enforce_recipient_rate_limit(self, normalized_email: str) -> None:
-        """Rate-limit outbound emails per recipient address to prevent abuse."""
-        if not self.redis:
-            return
-        limiter = RateLimiter(self.redis)
-        await limiter.hit(
-            f"email_recipient:{normalized_email}",
-            self.settings.RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR,
-            3600,
-        )
 
     async def _create_default_org(self, user: User, org_name: str | None) -> Organization:
         name = org_name or f"{user.display_name or user.email}'s Org"

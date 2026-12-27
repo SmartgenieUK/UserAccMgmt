@@ -85,6 +85,19 @@ class EmailService:
         """
         await self.send_email(to_email, f"Your verification code: {otp}", text_body, html_body)
 
+    async def send_sign_in_code_email(self, to_email: str, otp: str) -> None:
+        minutes = self.settings.OTP_EXPIRE_MINUTES
+        warning = "Type it only on the page where you asked for it, and never give it to anyone. If you did not ask for it, ignore this email."
+        text_body = f"Your sign-in code is: {otp}\n\nIt expires in {minutes} minutes. {warning}"
+        html_body = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
+            <h2 style="color: #1e293b;">Sign in to your SmartGenie account</h2>
+            <p style="font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #0f172a; text-align: center;">{otp}</p>
+            <p style="color: #64748b;">This code expires in {minutes} minutes. {warning}</p>
+        </div>
+        """
+        await self.send_email(to_email, f"Your sign-in code: {otp}", text_body, html_body)
+
     async def send_password_reset_email(self, to_email: str, token: str) -> None:
         otp = token
         text_body = f"Your password reset code is: {otp}\n\nThis code expires in {self.settings.OTP_EXPIRE_MINUTES} minutes."
