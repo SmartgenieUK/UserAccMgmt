@@ -88,11 +88,11 @@ Resend verification (`POST /resend-verification`) allows an unverified user to r
 
 Login (`POST /login`) performs:
 
-1. User + credential lookup by normalized email.
-2. Verification gate (`is_verified` must be true).
-3. Lockout enforcement (`lockout_until`).
-4. Argon2 password verification.
-5. Failed-attempt accounting + lockout progression.
+1. Attempt accounting + lockout, in Redis, per email and caller address and per email overall, whether or not the email has an account.
+2. User + credential lookup by normalized email.
+3. Verification gate (`is_verified` must be true).
+4. Argon2 password verification; a disabled account is refused like a wrong password.
+5. Failed-attempt audit events (`login_failed`, `current_password_failed` when changing a password or email, `account_locked`), committed before the refusal.
 6. Membership resolution (specific org or default membership).
 7. Scope derivation from role.
 8. Access token minting (short-lived JWT).

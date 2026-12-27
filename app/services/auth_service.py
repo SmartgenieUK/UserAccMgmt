@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
+import logging
+import time
 import uuid
-from datetime import timedelta
+from typing import NoReturn
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +25,9 @@ from app.services.oauth_service import MAX_VERIFY_ATTEMPTS
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
 from app.services.org_service import available_slug
+from app.services.rate_limit_service import RateLimiter, count_hit
+
+logger = logging.getLogger("app.auth")
 
 
 class AuthService:
@@ -92,7 +99,7 @@ class AuthService:
         await self.session.commit()
         await self.email_service.send_verification_email(user.email, otp)
 
-    async def verify_email(self, email: str, otp: str) -> None:
+    async def verify_email(self, email: str, otp: str, address: str) -> None:
         normalized = normalize_email(email)
         await self._verify_otp(normalized, otp, "email_verify")
         result = await self.session.execute(select(User).where(User.normalized_email == normalized))
@@ -102,29 +109,28 @@ class AuthService:
         user.is_verified = True
         await self.audit_service.log_event(action="email_verified", user_id=str(user.id))
         await self.session.commit()
+        await self._clear_password_tries(normalized, address)  # tries made before the account existed
 
-    async def login(self, email: str, password: str, org_id: str | None, ip: str | None, user_agent: str | None):
+    async def login(self, email: str, password: str, org_id: str | None, ip: str | None, user_agent: str | None, address: str):
         normalized = normalize_email(email)
+        locks = await self._count_password_try(normalized, address)
         result = await self.session.execute(
             select(User).options(selectinload(User.credential)).where(User.normalized_email == normalized)
         )
         user = result.scalar_one_or_none()
         if not user or not user.credential:
-            await self.audit_service.log_event(action="login_failed", metadata={"email": email})
-            raise AuthError("Invalid credentials", code="invalid_credentials")
+            await self._refuse_password(locks, normalized)
         if not user.is_verified:
+            await self._clear_password_tries(normalized, address)  # no password was checked, so nothing was guessed
             raise AuthError("Email not verified", code="email_not_verified")
 
         credential = user.credential
-        if credential.lockout_until and credential.lockout_until > utcnow():
-            raise AuthError("Account locked. Try later.", code="account_locked")
+        # A disabled person gets the wrong-password answer, so the reply never says the account is disabled.
+        if not verify_password(password, credential.password_hash) or not user.is_active:
+            await self._refuse_password(locks, normalized, str(user.id))
 
-        if not verify_password(password, credential.password_hash):
-            await self._record_failed_login(credential)
-            await self.audit_service.log_event(action="login_failed", user_id=str(user.id))
-            raise AuthError("Invalid credentials", code="invalid_credentials")
-
-        await self._clear_failed_login(credential)
+        await self._clear_password_tries(normalized, address)
+        credential.last_login_at = utcnow()
 
         membership = await self._resolve_membership(user.id, org_id)
         scopes = resolve_scopes(membership.role)
@@ -147,6 +153,8 @@ class AuthService:
         refresh_obj = await self.token_service.verify_refresh_token(new_refresh)
 
         user = await self.session.get(User, refresh_obj.user_id)
+        if not user.is_active:
+            raise AuthError("Invalid refresh token", code="refresh_invalid")
         # Not a member: this raises before the commit, so the rotation rolls back and the caller's token still works.
         membership = await self._resolve_membership(user.id, org_id)
         scopes = resolve_scopes(membership.role)
@@ -176,7 +184,7 @@ class AuthService:
         await self.session.commit()
         await self.email_service.send_password_reset_email(user.email, otp)
 
-    async def confirm_password_reset(self, email: str, otp: str, new_password: str) -> None:
+    async def confirm_password_reset(self, email: str, otp: str, new_password: str, address: str) -> None:
         await self.hooks.run_password_policy(new_password)
         normalized = normalize_email(email)
         await self._verify_otp(normalized, otp, "password_reset")
@@ -193,10 +201,10 @@ class AuthService:
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_reset", user_id=str(user.id))
         await self.session.commit()
+        await self._clear_password_tries(normalized, address)  # the emailed code proved who this is, so it also unlocks
 
-    async def change_password(self, user: User, current_password: str, new_password: str) -> None:
-        if not verify_password(current_password, user.credential.password_hash):
-            raise AuthError("Invalid current password", code="invalid_password")
+    async def change_password(self, user: User, current_password: str, new_password: str, address: str) -> None:
+        await self._check_current_password(user, current_password, address)
         await self.hooks.run_password_policy(new_password)
         user.credential.password_hash = hash_password(new_password)
         user.credential.password_changed_at = utcnow()
@@ -204,9 +212,8 @@ class AuthService:
         await self.audit_service.log_event(action="password_changed", user_id=str(user.id))
         await self.session.commit()
 
-    async def request_email_change(self, user: User, new_email: str, current_password: str) -> None:
-        if not verify_password(current_password, user.credential.password_hash):
-            raise AuthError("Invalid password", code="invalid_password")
+    async def request_email_change(self, user: User, new_email: str, current_password: str, address: str) -> None:
+        await self._check_current_password(user, current_password, address)
         normalized = normalize_email(new_email)
         existing = await self.session.execute(select(User).where(User.normalized_email == normalized))
         if existing.scalar_one_or_none():
@@ -236,32 +243,87 @@ class AuthService:
         await self.session.commit()
 
     async def _resolve_membership(self, user_id: str, org_id: str | None) -> Membership:
+        # A switched-off organization counts as no membership.
+        memberships = (
+            select(Membership)
+            .join(Organization, Organization.id == Membership.org_id)
+            .where(Membership.user_id == user_id, Organization.is_active.is_(True))
+        )
         if org_id:
-            result = await self.session.execute(
-                select(Membership).where(Membership.user_id == user_id, Membership.org_id == org_id)
-            )
+            result = await self.session.execute(memberships.where(Membership.org_id == org_id))
             membership = result.scalar_one_or_none()
             if not membership:
                 raise AuthError("No membership for organization", code="org_membership_missing")
             return membership
         # Default org for a multi-org user: the earliest membership (plan D2, 2026-09-14).
-        result = await self.session.execute(
-            select(Membership).where(Membership.user_id == user_id).order_by(Membership.created_at, Membership.id)
-        )
+        result = await self.session.execute(memberships.order_by(Membership.created_at, Membership.id))
         membership = result.scalars().first()
         if not membership:
             raise AuthError("No organization membership", code="org_membership_missing")
         return membership
 
-    async def _record_failed_login(self, credential: Credential) -> None:
-        credential.failed_login_attempts += 1
-        if credential.failed_login_attempts >= self.settings.LOCKOUT_THRESHOLD:
-            credential.lockout_until = utcnow() + timedelta(minutes=self.settings.LOCKOUT_DURATION_MINUTES)
+    @staticmethod
+    def _password_try_keys(normalized_email: str, address: str, period: int) -> tuple[str, str]:
+        return f"password_tries:{normalized_email}:{address}", f"password_tries:{normalized_email}:all:{int(time.time()) // period}"
 
-    async def _clear_failed_login(self, credential: Credential) -> None:
-        credential.failed_login_attempts = 0
-        credential.lockout_until = None
-        credential.last_login_at = utcnow()
+    async def _count_password_try(self, normalized_email: str, address: str) -> str | None:
+        """Count a sign-in try before anything is checked, so guesses sent together cannot get past the lock.
+
+        LOCKOUT_THRESHOLD tries lock the email for the address they came from, so a stranger cannot keep the real
+        person out. Ten times that, from any addresses, locks it for everyone, so guesses cannot be spread out.
+        Every email typed is counted, so the answers do not show whether it has an account. A try during a lock does
+        not extend it. Returns who this try locks out if it is wrong: "address", "everyone" or None.
+        """
+        if not self.redis:
+            return None
+        period, limit = self.settings.LOCKOUT_DURATION_MINUTES * 60, self.settings.LOCKOUT_THRESHOLD
+        mine, everyone = self._password_try_keys(normalized_email, address, period)
+        if int(await self.redis.get(everyone) or 0) >= limit * 10:  # before counting it against this address
+            raise AuthError("Account locked. Try later.", code="account_locked")
+        locks = None
+        for key, most, who in ((mine, limit, "address"), (everyone, limit * 10, "everyone")):
+            tries = await count_hit(self.redis, key, period)
+            if tries > most:
+                raise AuthError("Account locked. Try later.", code="account_locked")
+            await self.redis.expire(key, period)
+            if tries == most:
+                locks = who
+        return locks
+
+    async def _clear_password_tries(self, normalized_email: str, address: str) -> None:
+        if not self.redis:
+            return
+        try:
+            for key in self._password_try_keys(normalized_email, address, self.settings.LOCKOUT_DURATION_MINUTES * 60):
+                await self.redis.delete(key)
+        except RedisError as exc:  # what the person asked for is done; the counts end by themselves
+            logger.error("redis unavailable, password tries not cleared: %s", type(exc).__name__)
+
+    async def _refuse_password(
+        self, locks: str | None, normalized_email: str, user_id: str | None = None,
+        action: str = "login_failed",
+        detail: str = "Invalid credentials", code: str = "invalid_credentials",
+    ) -> NoReturn:
+        # Commit before raising: the session closes without committing. An address with no account is hashed, never stored.
+        about = {} if user_id else {"email_hash": hashlib.sha256(normalized_email.encode()).hexdigest()}
+        await self.audit_service.log_event(action=action, user_id=user_id, metadata=about)
+        if locks:
+            await self.audit_service.log_event(action="account_locked", user_id=user_id, metadata={**about, "locked_for": locks})
+        await self.session.commit()
+        raise AuthError(detail, code=code)
+
+    async def _check_current_password(self, user: User, password: str, address: str) -> None:
+        """A signed-in person's password, counted with sign-in tries, so a stolen login cannot be used to guess it."""
+        if not user.credential:  # made through Entra, Microsoft or Google: there is no password to check
+            raise AuthError("Invalid current password", code="invalid_password")
+        await self.session.commit()  # gives the database connection back while Redis is asked
+        locks = await self._count_password_try(user.normalized_email, address)
+        if not verify_password(password, user.credential.password_hash):
+            await self._refuse_password(
+                locks, user.normalized_email, str(user.id),
+                "current_password_failed", "Invalid current password", "invalid_password",
+            )
+        await self._clear_password_tries(user.normalized_email, address)
 
     async def _store_otp(self, key: str, otp: str, purpose: str, extra: dict | None = None) -> None:
         import json
@@ -282,9 +344,7 @@ class AuthService:
         if not raw:
             raise ValidationError("Invalid or expired code", code="otp_invalid")
         # Count the try before comparing, so parallel guesses cannot get past the limit.
-        attempts = await self.redis.incr(f"{redis_key}:attempts")
-        if attempts == 1:
-            await self.redis.expire(f"{redis_key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
+        attempts = await count_hit(self.redis, f"{redis_key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
         data = json.loads(raw)
         if attempts > MAX_VERIFY_ATTEMPTS or not hmac.compare_digest(otp.encode(), data["otp"].encode()):
             if attempts >= MAX_VERIFY_ATTEMPTS:
@@ -299,7 +359,6 @@ class AuthService:
         """Rate-limit outbound emails per recipient address to prevent abuse."""
         if not self.redis:
             return
-        from app.services.rate_limit_service import RateLimiter
         limiter = RateLimiter(self.redis)
         await limiter.hit(
             f"email_recipient:{normalized_email}",

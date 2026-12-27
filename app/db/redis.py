@@ -14,7 +14,7 @@ async def init_redis(settings: Settings, app: Any) -> None:
         app.state.redis = None
         return
 
-    redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    redis = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
     try:
         await redis.ping()
     except Exception as exc:  # pragma: no cover

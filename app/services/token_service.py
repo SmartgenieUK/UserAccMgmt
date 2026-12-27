@@ -53,8 +53,8 @@ class TokenService:
         return f"{token_id}.{secret}"
 
     async def verify_refresh_token(self, token: str) -> RefreshToken:
-        token_id_str, secret = split_token(token)
         try:
+            token_id_str, secret = split_token(token)
             token_id = uuid.UUID(token_id_str)
         except ValueError:
             raise AuthError("Invalid refresh token", code="refresh_invalid")

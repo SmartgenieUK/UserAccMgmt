@@ -19,7 +19,7 @@ from app.services.audit_service import AuditService
 from app.services.email_service import EmailService
 from app.services.identity_link_service import IdentityLinkService
 from app.services.oauth_providers import OAuthUserInfo, profile_hint
-from app.services.rate_limit_service import RateLimiter
+from app.services.rate_limit_service import RateLimiter, count_hit
 from app.services.token_service import TokenService
 from app.utils.security import generate_pkce_pair, normalize_email
 
@@ -62,7 +62,8 @@ class OAuthStateStore:
             raw = await self.redis.get(key)
             if not raw:
                 raise AuthError("Invalid OAuth state", code="oauth_state_invalid")
-            await self.redis.delete(key)
+            if not await self.redis.delete(key):  # a concurrent request already used it
+                raise AuthError("Invalid OAuth state", code="oauth_state_invalid")
             payload = json.loads(raw)
             return OAuthState(code_verifier=payload["code_verifier"], redirect_uri=payload["redirect_uri"])
         data = self._memory.pop(state, None)
@@ -133,9 +134,7 @@ class OAuthService:
         raw = await self.redis.get(key) if self.redis else None
         if not raw:
             raise AuthError("Invalid or expired code", code="otp_invalid")
-        attempts = await self.redis.incr(f"{key}:attempts")
-        if attempts == 1:
-            await self.redis.expire(f"{key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
+        attempts = await count_hit(self.redis, f"{key}:attempts", self.settings.OTP_EXPIRE_MINUTES * 60)
         pending = json.loads(raw)
         if attempts > MAX_VERIFY_ATTEMPTS or not hmac.compare_digest(otp.encode(), pending["otp"].encode()):
             if attempts >= MAX_VERIFY_ATTEMPTS:
@@ -222,6 +221,10 @@ class OAuthService:
             display_name=display_name,
             email_verified=email_verified,
         )
+        # A disabled person: the same answer as a sign-in that cannot be linked, so it does not say "disabled".
+        # Nothing is committed, so a new provider link is dropped too.
+        if not user.is_active:
+            raise AuthError("Email not verified", code="identity_link_unverified")
 
         # Prefill is a suggestion only. It never completes Welcome or overwrites a saved choice.
         if not user.profile_completed:
@@ -258,11 +261,7 @@ class OAuthService:
         return access_token, refresh_token, expires_in
 
     async def _get_primary_membership(self, user: User) -> Membership:
-        # Earliest membership is the default org (plan D2, 2026-09-14).
-        result = await self.session.execute(
-            select(Membership).where(Membership.user_id == user.id).order_by(Membership.created_at, Membership.id)
-        )
-        membership = result.scalars().first()
+        membership = await IdentityLinkService(self.session).primary_membership(user)
         if not membership:
             raise ConflictError("User has no organization", code="org_missing")
         return membership

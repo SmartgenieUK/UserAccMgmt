@@ -1,0 +1,204 @@
+"""A disabled person, or a switched-off workspace, gets no login from any route: password, social or renewal.
+
+Each refusal is the answer that route already gives for something else, so it does not say the account is
+disabled. `fresh_client` closes every request's session without committing, as production does.
+"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import jwt
+import pytest
+from sqlalchemy import func, select, update
+
+from app.models import Credential, ExternalIdentity, Membership, Organization, RefreshToken, Role, User
+from app.models.enums import ExternalProvider
+from app.security.hashing import hash_password
+from app.services import oauth_providers
+from app.services.identity_link_service import IdentityLinkService
+from app.utils.time import utcnow
+
+EMAIL = "person@example.com"
+PASSWORD = "StrongPass1!"
+SUB = "google-sub-1"
+
+
+@pytest.fixture()
+def provider(monkeypatch):
+    """The provider's HTTP client is faked; UAM's own parsing and routes are real."""
+    answer = {"sub": SUB, "email": EMAIL, "email_verified": True}
+
+    class Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return dict(answer)
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def fetch_token(self, *args, **kwargs):
+            return {"access_token": "at"}
+
+        async def get(self, url):
+            return Resp()
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(oauth_providers, "AsyncOAuth2Client", Client)
+    return answer
+
+
+@pytest.fixture()
+async def person(session_factory):
+    """Admin of their first workspace, read-only in a second, linked to Google, with a password."""
+    async with session_factory() as s:
+        user = User(email=EMAIL, normalized_email=EMAIL, is_verified=True)
+        first, second = Organization(name="First", slug="first"), Organization(name="Second", slug="second")
+        s.add_all([user, first, second])
+        await s.flush()
+        s.add_all([
+            Membership(user_id=user.id, org_id=first.id, role=Role.ADMIN, created_at=utcnow() - timedelta(days=2)),
+            Membership(user_id=user.id, org_id=second.id, role=Role.READONLY, created_at=utcnow() - timedelta(days=1)),
+            Credential(user_id=user.id, password_hash=hash_password(PASSWORD)),
+            ExternalIdentity(user_id=user.id, provider=ExternalProvider.GOOGLE, provider_user_id=SUB, email=EMAIL),
+        ])
+        await s.commit()
+        return {"user": user.id, "first": first.id, "second": second.id}
+
+
+async def _set(session_factory, model, row_id, active):
+    async with session_factory() as s:
+        await s.execute(update(model).where(model.id == row_id).values(is_active=active))
+        await s.commit()
+
+
+async def _login(client, password=PASSWORD, **body):
+    return await client.post("/api/v1/login", json={"email": EMAIL, "password": password, **body})
+
+
+async def _social(client, fake_redis):
+    fake_redis.store["oauth:state:st"] = json.dumps({"code_verifier": "v", "redirect_uri": "http://cb"})
+    return await client.post("/api/v1/oauth/google/callback", json={"code": "c", "state": "st"})
+
+
+async def _renew(client, token, **body):
+    return await client.post("/api/v1/refresh", json={"refresh_token": token, **body})
+
+
+def _org(response) -> tuple[str, str]:
+    assert response.status_code == 200, response.text
+    claims = jwt.decode(response.json()["access_token"], options={"verify_signature": False})
+    return claims["org_id"], claims["role"]
+
+
+# --- a disabled person ---------------------------------------------------------------------------------------
+
+
+async def test_password_sign_in_answers_a_disabled_person_exactly_like_a_wrong_password(fresh_client, session_factory, person):
+    wrong = await _login(fresh_client, password="WrongPass1!")
+    await _set(session_factory, User, person["user"], False)
+    right = await _login(fresh_client)
+    assert (right.status_code, right.json()) == (wrong.status_code, wrong.json())
+    assert right.json()["error"]["code"] == "invalid_credentials"
+
+
+async def test_social_sign_in_refuses_a_disabled_person(fresh_client, session_factory, fake_redis, provider, person):
+    await _set(session_factory, User, person["user"], False)
+    r = await _social(fresh_client, fake_redis)
+    assert (r.status_code, r.json()) == (401, {"error": {"code": "identity_link_unverified", "message": "Email not verified"}})
+    async with session_factory() as s:
+        assert (await s.execute(select(func.count()).select_from(RefreshToken))).scalar_one() == 0
+
+
+async def test_a_new_provider_cannot_be_linked_to_a_disabled_person(fresh_client, session_factory, fake_redis, provider, person):
+    await _set(session_factory, User, person["user"], False)
+    provider["sub"] = "another-google-account"
+    assert (await _social(fresh_client, fake_redis)).status_code == 401
+    async with session_factory() as s:
+        assert (await s.execute(select(ExternalIdentity.provider_user_id))).scalars().all() == [SUB]
+
+
+async def test_social_sign_in_by_emailed_code_refuses_a_disabled_person(fresh_client, session_factory, fake_redis, provider, person, sent_otps):
+    await _set(session_factory, User, person["user"], False)
+    provider.update(sub="another-google-account", email_verified=False)
+    pending = await _social(fresh_client, fake_redis)
+    assert pending.status_code == 202, pending.text
+    r = await fresh_client.post("/api/v1/oauth/verify", json={"pending_id": pending.json()["pending_id"], "otp": sent_otps[-1]})
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "identity_link_unverified")
+
+
+@pytest.mark.parametrize("choose", [False, True])
+async def test_renewal_refuses_a_disabled_person(fresh_client, session_factory, person, choose):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    await _set(session_factory, User, person["user"], False)
+    r = await _renew(fresh_client, token, **({"org_id": str(person["second"])} if choose else {}))
+    assert (r.status_code, r.json()) == (401, {"error": {"code": "refresh_invalid", "message": "Invalid refresh token"}})
+
+
+async def test_a_re_enabled_person_can_sign_in_every_way_again(fresh_client, session_factory, fake_redis, provider, person):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    await _set(session_factory, User, person["user"], False)
+    assert [(await _login(fresh_client)).status_code, (await _social(fresh_client, fake_redis)).status_code,
+            (await _renew(fresh_client, token)).status_code] == [401, 401, 401]
+    await _set(session_factory, User, person["user"], True)
+    for r in (await _login(fresh_client), await _social(fresh_client, fake_redis), await _renew(fresh_client, token)):
+        assert _org(r) == (str(person["first"]), "admin")
+
+
+# --- a switched-off workspace --------------------------------------------------------------------------------
+
+
+async def test_a_switched_off_workspace_cannot_be_chosen(fresh_client, session_factory, person):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    await _set(session_factory, Organization, person["second"], False)
+    for r in (await _login(fresh_client, org_id=str(person["second"])), await _renew(fresh_client, token, org_id=str(person["second"]))):
+        assert (r.status_code, r.json()["error"]["code"]) == (401, "org_membership_missing")
+    assert _org(await _renew(fresh_client, token)) == (str(person["first"]), "admin")
+
+
+async def test_with_the_oldest_workspace_off_the_next_one_is_used(fresh_client, session_factory, fake_redis, provider, person):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    await _set(session_factory, Organization, person["first"], False)
+    for r in (await _login(fresh_client), await _social(fresh_client, fake_redis), await _renew(fresh_client, token)):
+        assert _org(r) == (str(person["second"]), "readonly")
+    async with session_factory() as s:  # the plan lookups for other apps must pick the same one
+        membership = await IdentityLinkService(s).primary_membership(await s.get(User, person["user"]))
+        assert membership.org_id == person["second"]
+
+
+async def test_with_every_workspace_off_nobody_signs_in(fresh_client, session_factory, fake_redis, provider, person):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    for org in ("first", "second"):
+        await _set(session_factory, Organization, person[org], False)
+    got = [(r.status_code, r.json()["error"]["code"]) for r in
+           (await _login(fresh_client), await _social(fresh_client, fake_redis), await _renew(fresh_client, token))]
+    assert got == [(401, "org_membership_missing"), (409, "org_missing"), (401, "org_membership_missing")]
+    await _set(session_factory, Organization, person["first"], True)
+    assert _org(await _renew(fresh_client, token)) == (str(person["first"]), "admin")
+
+
+# --- a badly formed refresh token ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("route", ["refresh", "logout"])
+@pytest.mark.parametrize("token", ["nodot", ".", "a.b", "é.é", "00000000-0000-4000-8000-000000000000."])
+async def test_a_badly_formed_token_is_a_401(fresh_client, route, token):
+    r = await fresh_client.post(f"/api/v1/{route}", json={"refresh_token": token})
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "refresh_invalid")
+
+
+@pytest.mark.parametrize("route", ["refresh", "logout"])
+async def test_a_live_token_with_an_oversized_secret_is_a_401(fresh_client, person, route):
+    token = (await _login(fresh_client)).json()["refresh_token"]
+    r = await fresh_client.post(f"/api/v1/{route}", json={"refresh_token": token.split(".")[0] + "." + "x" * 5000})
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "refresh_invalid")
+
+
+async def test_an_oversized_password_is_a_wrong_password(fresh_client, person):
+    r = await _login(fresh_client, password="x" * 5000)
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_credentials")

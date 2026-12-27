@@ -350,7 +350,7 @@ For every sign-in and reset error code and what an app should show, see `docs/IN
 - `401 invalid_credentials`: wrong email or password, no account, or an account with no UAM password (made by Entra, Microsoft or Google sign-in; set one with password reset).
 - `401` `{"detail": "Not authenticated"}` / `"Invalid or expired token"`: missing, invalid or expired access token.
 - `401 email_not_verified`: verify email before login.
-- `401 account_locked`: too many failed logins; wait for lockout window.
+- `401 account_locked`: too many failed logins; wait for lockout window, or reset the password to unlock at once on the network you reset it from.
 - `422 otp_invalid` (`401` from `/oauth/verify`): the code is wrong, already used or past its 10-minute TTL — request a fresh one.
 - `401 invalid_client`: client_id/secret wrong or application disabled.
 - `403 forbidden` / `Insufficient permissions`: role or scope does not allow action.

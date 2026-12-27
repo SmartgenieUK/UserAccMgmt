@@ -81,11 +81,12 @@ Body: `email`, `password`, optional `org_id`.
 
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
-| 401 | `invalid_credentials` | Wrong password, **no account for this email, or an account with no UAM password** (made through Entra, Microsoft or Google). UAM does not say which, on purpose. | "Email or password not recognised. If you usually use SmartGenie, Microsoft or Google sign-in, use that, or set a UAM password with Forgot password." |
+| 401 | `invalid_credentials` | Wrong password, **no account for this email, or an account with no UAM password** (made through Entra, Microsoft or Google), or a disabled account. UAM does not say which, on purpose. | "Email or password not recognised. If you usually use SmartGenie, Microsoft or Google sign-in, use that, or set a UAM password with Forgot password." |
 | 401 | `email_not_verified` | Registered but not verified | "Verify your email first" and offer to resend the code |
-| 401 | `account_locked` | 5 wrong passwords: locked for 15 minutes | "Too many attempts. Try again in 15 minutes." |
-| 401 | `org_membership_missing` | The person is not in the `org_id` given, or in no organisation at all | With `org_id`: an app bug; sign in without it, or with one from `/api/v1/orgs`. Without: a UAM fault; report it |
+| 401 | `account_locked` | 5 wrong passwords for this email from one network, or 50 from any: locked for 15 minutes, for that network or for everyone. An email with no account gets the same answer. Setting a new password with Forgot password unlocks it at once on the network the person reset it from; social sign-in is not locked | "Too many attempts. Try again in 15 minutes, or reset your password on this device." |
+| 401 | `org_membership_missing` | The person is not in the `org_id` given, or it is switched off. Without `org_id`: they have no active organisation | With `org_id`: sign in without it, or with one from `/api/v1/orgs`. Without: "We couldn't sign you in. Contact support." |
 | 429 | `rate_limited` | More than 10 sign-ins a minute from one network | "Too many attempts. Wait a minute." |
+| 503 | `temporarily_unavailable` | A service UAM depends on is down. Registering, sign-in through any provider, and emailed codes can all answer this; the person did nothing wrong | "Something's wrong on our side. Try again in a minute." |
 
 ## 4. Forgot password
 
@@ -131,14 +132,14 @@ Check the password against section 6 in your form before sending, so people rare
 |---|---|---|---|---|
 | callback | 401 | `oauth_state_invalid` | The `state` is unknown or older than 10 minutes, or the page was reloaded | "Sign-in took too long. Start again." |
 | callback | 401 | `oauth_email_unverified` | The provider gave no email address | "Your account didn't share an email address." |
-| callback | 401 | `identity_link_unverified` | The email belongs to a UAM account that could not be safely linked | "We couldn't link this sign-in. Contact support." |
+| callback or verify | 401 | `identity_link_unverified` | The sign-in belongs to a UAM account that cannot be used with it. UAM does not say why, on purpose | "We couldn't link this sign-in. Contact support." |
 | callback | 401 | `otp_unavailable` | The code store is down | "Sign-in is unavailable. Try again shortly." |
 | authorize | 401 | `oauth_redirect_missing` | The deployment has no redirect address for this provider | A configuration fault: report it |
 | callback | 401 | `oauth_redirect_mismatch` | A `redirect_uri` was sent that is not the one this sign-in started with. It is optional: leave it out | An app bug |
 | authorize | 422 | `app_not_allowed` | The `app` name is not in UAM's list | An app bug, or a configuration fault: report it |
 | authorize | 422 | `domain_hint_not_allowed` | `domain_hint` is not accepted for this provider | An app bug |
 | verify | 401 | `otp_invalid` | Wrong, used or expired code; after 5 wrong tries the pending sign-in is closed | "That code didn't work." After 5 tries: "Start sign-in again." |
-| callback or verify | 409 | `org_missing` | The account has no organisation | A UAM fault: report it |
+| callback or verify | 409 | `org_missing` | The account has no active organisation | "We couldn't sign you in. Contact support." |
 
 ## 6. Password policy
 
@@ -152,15 +153,15 @@ The access token lasts 15 minutes; the refresh token lasts 7 days. Renew with `P
 (body: `refresh_token`; a browser app can instead send the refresh cookie with its CSRF header).
 
 To renew into a particular organisation, add its `org_id` to the body. The new access token carries that
-organisation and the person's role there. Without `org_id`, the token is for the organisation they joined
-first, so send it on every renewal, not only when switching. If a renewal with `org_id` is refused with a
+organisation and the person's role there. Without `org_id`, the token is for the first active
+organisation they joined, so send it on every renewal, not only when switching. If a renewal with `org_id` is refused with a
 row marked *, the refresh token sent is not used up.
 
 | Status | `error.code` | Meaning | Show |
 |---|---|---|---|
-| 401 | `refresh_invalid` | Not a valid refresh token | Sign the person in again |
+| 401 | `refresh_invalid` | Not a valid refresh token, or the account has been disabled | Sign the person in again |
 | 401 | `refresh_expired` | Expired, or revoked (for example by a password reset) | Sign the person in again |
-| 401 | `org_membership_missing` * | The person is not a member of that `org_id` | Stay in the current organisation; "You don't have access to that workspace." |
+| 401 | `org_membership_missing` * | The person is not a member of that `org_id`, or it is switched off. Without `org_id`: they have no active organisation | Switching: stay in the current organisation; "You don't have access to that workspace." If the current one is refused: renew without `org_id`, and if that is refused too, sign the person in again |
 | 422 | none (`detail` list) * | `org_id` is not a valid id | An app fault: fix the request |
 
 ## 8. Limits at a glance
@@ -170,6 +171,6 @@ row marked *, the refresh token sent is not used up.
 | Emailed codes | 6 digits, 10 minutes, single use |
 | Emails to one address | 3 an hour |
 | Reset requests from one network | 5 an hour |
-| Sign-ins | 10 a minute |
-| Wrong passwords before lock | 5, then locked 15 minutes |
+| Sign-ins from one network | 10 a minute |
+| Wrong passwords before lock (sign-in, change password and change email count together) | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
 | Sign-in round trip (`state`) | 10 minutes |

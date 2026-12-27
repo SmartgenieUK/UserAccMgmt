@@ -122,14 +122,14 @@ First 10 minutes:
 Check:
 
 1. Email verification status (`is_verified`) for affected accounts.
-2. Lockout fields (`failed_login_attempts`, `lockout_until`) in `credentials`.
+2. Lockout: `account_locked` in the audit events (`locked_for`: `address` is one network only, often a stranger guessing; `everyone` is the whole email), and the Redis keys `password_tries:<email>:*` (5 tries from one address, 50 in all). The lockout columns in `credentials` are not used.
 3. JWT secret mismatch across revisions.
 4. Token expiration/time skew issues.
 
 Mitigation:
 
 1. Roll back revision if regression introduced.
-2. Clear unintended lockouts only after confirmation.
+2. Clear unintended lockouts only after confirmation: the person resets their password from the network that is locked, or an operator deletes those Redis keys. They expire within 15 minutes.
 3. If provider-specific, disable affected OAuth button temporarily in UI/docs.
 
 ### 6.2 PostgreSQL Unavailable
@@ -150,8 +150,11 @@ Actions:
 
 Symptoms:
 
-- rate-limiting failures or degraded behavior
-- readiness may fail if Redis required
+- `/api/v1/ready` answers 503, while `/api/v1/health` still answers 200. Azure's own probes only check that the port is open, so Azure shows the app as healthy
+- sign-in, sign-up, emailed codes, app credentials, and changing a password or email answer 503 `temporarily_unavailable`
+- renewals, account and billing pages keep working, and the overall request limit is counted in memory; if Redis hangs rather than refuses, that count gives up after about a quarter of a second, and requests arriving in the 5 seconds after a failure skip Redis. Sign-in and codes wait up to 2 seconds for each Redis step before their 503
+- the log shows `redis unavailable`
+- do not restart the app or start a new revision: neither can start until Redis is back, and there is only one replica
 
 Actions:
 
