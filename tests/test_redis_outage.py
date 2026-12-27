@@ -186,13 +186,20 @@ async def test_a_sign_in_state_works_once_even_for_two_requests_together(fake_re
 async def test_the_limit_in_memory_forgets_addresses_that_are_done(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr("app.services.rate_limit_service.time", SimpleNamespace(time=lambda: now[0]))
-    monkeypatch.setattr("app.services.rate_limit_service.MEMORY_KEYS", 3)
     limiter = InMemoryRateLimiter()
     for key in "abc":
         await limiter.hit(key, 5, 60)
-    now[0] += 61
+    now[0] += 30
     await limiter.hit("d", 5, 60)
-    assert set(limiter._store) == {"d"}
+    now[0] += 31
+    kept = limiter._store
+    await limiter.hit("e", 5, 60)
+    assert set(limiter._store) == {"d", "e"}  # a, b and c have ended; d has not
+    swept = limiter._store
+    assert swept is not kept
+    now[0] += 59
+    await limiter.hit("f", 5, 60)
+    assert limiter._store is swept  # at most one sweep a period, however many callers there are
 
 
 async def test_the_request_log_shows_the_wait_for_redis_and_the_refusal(client, monkeypatch, caplog):

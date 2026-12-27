@@ -14,7 +14,7 @@ from app.services.rate_limit_service import InMemoryRateLimiter, client_address,
 logger = logging.getLogger("app.rate_limit")
 
 # While Redis is down the overall limit is counted here instead. This count is separate from the one in Redis, so an
-# address can get up to twice the limit in a minute when Redis goes or comes back.
+# address has two allowances, each with its own minute, while Redis goes or comes back.
 _while_redis_is_down = InMemoryRateLimiter()
 
 # The Entra token-issuance callout is a Tier-0 sign-in dependency called from Entra's own IPs, not end
