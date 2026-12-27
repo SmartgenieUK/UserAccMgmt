@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import time
 import uuid
 from typing import NoReturn
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +26,8 @@ from app.utils.security import normalize_email
 from app.utils.time import utcnow
 from app.services.org_service import available_slug
 from app.services.rate_limit_service import RateLimiter, count_hit
+
+logger = logging.getLogger("app.auth")
 
 
 class AuthService:
@@ -287,9 +291,13 @@ class AuthService:
         return locks
 
     async def _clear_password_tries(self, normalized_email: str, address: str) -> None:
-        if self.redis:
+        if not self.redis:
+            return
+        try:
             for key in self._password_try_keys(normalized_email, address, self.settings.LOCKOUT_DURATION_MINUTES * 60):
                 await self.redis.delete(key)
+        except RedisError as exc:  # what the person asked for is done; the counts end by themselves
+            logger.error("redis unavailable, password tries not cleared: %s", type(exc).__name__)
 
     async def _refuse_password(
         self, locks: str | None, normalized_email: str, user_id: str | None = None,
@@ -305,6 +313,9 @@ class AuthService:
 
     async def _check_current_password(self, user: User, password: str, address: str) -> None:
         """A signed-in person's password, counted with sign-in tries, so a stolen login cannot be used to guess it."""
+        if not user.credential:  # made through Entra, Microsoft or Google: there is no password to check
+            raise AuthError("Invalid current password", code="invalid_password")
+        await self.session.commit()  # gives the database connection back while Redis is asked
         locks = await self._count_password_try(user.normalized_email, address)
         if not verify_password(password, user.credential.password_hash):
             await self._refuse_password(

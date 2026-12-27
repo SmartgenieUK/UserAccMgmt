@@ -18,10 +18,10 @@ async def health():
 
 @router.get("/ready")
 async def ready(request: Request, session: AsyncSession = Depends(get_session)):
-    await session.execute(text("SELECT 1"))
     redis = getattr(request.app.state, "redis", None)
     if redis:
-        await redis.ping()
+        await redis.ping()  # first, so no database connection is held while Redis is slow
+    await session.execute(text("SELECT 1"))
     return {"status": "ready"}
 
 

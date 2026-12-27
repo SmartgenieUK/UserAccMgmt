@@ -8,13 +8,21 @@ import asyncio
 import time
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisDown
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import get_settings
 from app.db.redis import init_redis
+from app.db.session import get_session
 from app.main import app
-from app.services.rate_limit_service import count_hit
-from tests.test_password_guessing import EMAIL, NEW_PASSWORD, PASSWORD, person  # noqa: F401  (fixture)
+from app.models import Credential
+from app.services.oauth_service import OAuthState, OAuthStateStore
+from app.services.rate_limit_service import InMemoryRateLimiter, count_hit
+from tests.conftest import FakePipeline
+from tests.test_password_guessing import EMAIL, NEW_PASSWORD, PASSWORD, codes, person  # noqa: F401  (fixtures)
 
 UNAVAILABLE = {"error": {"code": "temporarily_unavailable", "message": "Temporarily unavailable. Try again shortly."}}
 REFUSES = "redis://127.0.0.1:1"
@@ -77,6 +85,100 @@ async def test_a_stolen_login_cannot_guess_the_password(fresh_client, person, mo
     assert await guess(PASSWORD) == (401, "account_locked")
     await _use(monkeypatch, REFUSES)
     assert await guess(PASSWORD) == (503, "temporarily_unavailable")
+
+
+async def test_the_overall_limit_still_counts(client, monkeypatch):
+    monkeypatch.setattr("app.middleware.rate_limit._while_redis_is_down", InMemoryRateLimiter())
+    await _use(monkeypatch, REFUSES)
+    limit = get_settings().RATE_LIMIT_GLOBAL_PER_MINUTE
+    got = [(await client.get("/api/v1/health", headers={"X-Forwarded-For": "203.0.113.7"})).status_code for _ in range(limit + 1)]
+    assert got == [200] * limit + [429]
+    assert (await client.get("/api/v1/health", headers={"X-Forwarded-For": "198.51.100.9"})).status_code == 200
+
+
+async def test_a_reset_that_was_saved_says_so(fresh_client, person, codes, fake_redis, monkeypatch):  # noqa: F811
+    """Redis going away after the save: the password has changed, so "try again" would be wrong."""
+    await fresh_client.post("/api/v1/password-reset/request", json={"email": EMAIL})
+    delete = fake_redis.delete
+
+    async def fails_on_tries(key):
+        if key.startswith("password_tries:"):
+            raise RedisDown("gone")
+        return await delete(key)
+
+    monkeypatch.setattr(fake_redis, "delete", fails_on_tries)
+    r = await fresh_client.post("/api/v1/password-reset/confirm", json={"email": EMAIL, "otp": codes[-1], "new_password": NEW_PASSWORD})
+    assert r.status_code == 200
+    r = await fresh_client.post("/api/v1/login", json={"email": EMAIL, "password": NEW_PASSWORD})
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/api/v1/ready", None),
+    ("/api/v1/change-password", {"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+])
+async def test_no_database_connection_is_held_while_waiting_for_redis(engine, person, fake_redis, monkeypatch, path, body):  # noqa: F811
+    """There are few connections, so holding one through a slow Redis would stop everyone else."""
+    held = []
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def per_request_session():
+        async with sessions() as s:
+            current.append(s)
+            yield s
+
+    current = []
+
+    class Pipeline(FakePipeline):
+        async def execute(self):
+            held.append(current[-1].in_transaction() if current else False)
+            return await super().execute()
+
+    async def ping():
+        held.append(current[-1].in_transaction())
+
+    app.dependency_overrides[get_session] = per_request_session
+    app.state.redis = fake_redis
+    fake_redis.ping = ping
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            _, headers = await _signed_in(c)
+            monkeypatch.setattr(fake_redis, "pipeline", lambda: Pipeline(fake_redis))
+            current.clear()
+            r = await (c.post(path, json=body, headers=headers) if body else c.get(path))
+    finally:
+        app.dependency_overrides.clear()
+        app.state.redis = None
+    assert r.status_code == 200
+    assert len(held) >= 2 and not any(held)
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/api/v1/change-password", {"new_password": NEW_PASSWORD}),
+    ("/api/v1/change-email/request", {"new_email": "new@example.com"}),
+])
+async def test_an_account_with_no_password_is_refused(fresh_client, person, session_factory, path, body):  # noqa: F811
+    _, headers = await _signed_in(fresh_client)
+    async with session_factory() as s:
+        await s.execute(delete(Credential))
+        await s.commit()
+    r = await fresh_client.post(path, json={**body, "current_password": PASSWORD}, headers=headers)
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_password")
+
+
+async def test_a_sign_in_state_works_once_even_for_two_requests_together(fake_redis):
+    store = OAuthStateStore(fake_redis, get_settings())
+    await store.store("s", OAuthState(code_verifier="v", redirect_uri=None))
+    read = fake_redis.get
+
+    async def slow_get(key):
+        value = await read(key)
+        await asyncio.sleep(0)
+        return value
+
+    fake_redis.get = slow_get
+    got = await asyncio.gather(store.consume("s"), store.consume("s"), return_exceptions=True)
+    assert sorted(type(x).__name__ for x in got) == ["AuthError", "OAuthState"]
 
 
 async def test_not_ready(client, monkeypatch):
