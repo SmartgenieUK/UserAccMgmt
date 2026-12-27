@@ -152,6 +152,7 @@ Symptoms:
 
 - `/api/v1/ready` answers 503, while `/api/v1/health` still answers 200. Azure's own probes only check that the port is open, so Azure shows the app as healthy
 - sign-in, sign-up, emailed codes, app credentials, and changing a password or email answer 503 `temporarily_unavailable`
+- workspace invitations are refused too, because their limits cannot be counted
 - renewals, account and billing pages keep working, and the overall request limit is counted in memory; if Redis hangs rather than refuses, that count gives up after about a quarter of a second, and requests arriving in the 5 seconds after a failure skip Redis. Sign-in and codes wait up to 2 seconds for each Redis step before their 503
 - the log shows `redis unavailable`
 - do not restart the app or start a new revision: neither can start until Redis is back, and there is only one replica
@@ -187,7 +188,7 @@ address app tokens are for), `ACCOUNT_CLIENTS` (JSON: app id to its one return a
 without them), `ACCOUNT_GOOGLE_CLIENT_ID` and `ACCOUNT_GOOGLE_CLIENT_SECRET` (the page's own Google client, so Google can
 show the product's name; without them it uses `GOOGLE_CLIENT_ID`),
 `ACCOUNT_CODE_FALLBACK` (offer a code when Google fails; default true), `RATE_LIMIT_EMAILS_PER_MINUTE` and
-`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes sent, required while the page is on; keep them under the email service's own limits).
+`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes and invitations sent, required while the page is on; keep them under the email service's own limits).
 That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
 
 - Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.

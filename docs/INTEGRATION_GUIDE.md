@@ -187,7 +187,8 @@ To try it on your own machine with a pretend Google and mailbox: `python scripts
 | What | Limit |
 |---|---|
 | Emailed codes | 6 digits, 10 minutes, single use |
-| Emails to one address | 3 an hour |
+| Emails to one address, codes and invitations together | 3 an hour |
+| Invitations, when all sending is capped | a third of the hourly cap; a refused one answers 429 and is not sent |
 | Reset requests from one network | 5 an hour |
 | Codes sent by the sign-in page to people on one network | 30 an hour |
 | Sign-ins from one network | 10 a minute |

@@ -240,7 +240,7 @@ class AccountSignInService:
         except Exception as exc:  # noqa: BLE001 - any failure at Google's end leads to the same offer
             logger.warning("google sign-in failed: %s", type(exc).__name__)
         # A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for.
-        if info is None or not info.email or not (info.email_verified or await self._known_to_google(info.sub)):
+        if info is None or not (info.email and info.email_verified or await self._known_to_google(info.sub)):
             request["google_failed"] = True
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None

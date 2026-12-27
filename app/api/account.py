@@ -53,7 +53,7 @@ def _page(settings: Settings, body: str, status: int = 200) -> HTMLResponse:
         f'<p class="note">Stuck? Email <a href="mailto:{support}">{support}</a></p></main></body></html>'
     )
     # Some browsers apply form-action to where a form's answer redirects as well, so the return addresses are listed.
-    returns = {settings.ACCOUNT_PORTAL_REDIRECT_URI, *settings.ACCOUNT_CLIENTS.values()} - {None}
+    returns = {settings.ACCOUNT_PORTAL_REDIRECT_URI, *settings.ACCOUNT_CLIENTS.values()} - {None, ""}
     origins = sorted({"{0.scheme}://{0.netloc}".format(urlparse(url)) for url in returns})
     return HTMLResponse(html, status_code=status, headers={
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; "

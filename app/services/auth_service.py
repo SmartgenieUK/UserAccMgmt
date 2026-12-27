@@ -193,6 +193,8 @@ class AuthService:
         if not user:
             raise ValidationError("User not found", code="user_not_found")
         password_hash = hash_password(new_password)
+        # Locked before the change is timed: a sign-in under way is refused only if it is older than the change.
+        await self.token_service.lock_user(user.id)
         if user.credential:
             user.credential.password_hash = password_hash
             user.credential.password_changed_at = utcnow()
@@ -206,7 +208,9 @@ class AuthService:
     async def change_password(self, user: User, current_password: str, new_password: str, address: str) -> None:
         await self._check_current_password(user, current_password, address)
         await self.hooks.run_password_policy(new_password)
-        user.credential.password_hash = hash_password(new_password)
+        password_hash = hash_password(new_password)
+        await self.token_service.lock_user(user.id)  # before the change is timed, as in a reset
+        user.credential.password_hash = password_hash
         user.credential.password_changed_at = utcnow()
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
         await self.audit_service.log_event(action="password_changed", user_id=str(user.id))

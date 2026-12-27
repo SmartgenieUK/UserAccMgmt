@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
 from app.main import app
-from app.models import AuditEvent, Credential, ExternalIdentity, Membership, Organization, Plan, RefreshToken, Subscription, User
+from app.models import AuditEvent, Credential, ExternalIdentity, Invitation, Membership, Organization, Plan, RefreshToken, Subscription, User
 from app.models.enums import ExternalProvider, Role
 from app.security.hashing import hash_password
 from app.security.keys import get_keyring
@@ -507,6 +507,38 @@ async def test_a_password_reset_also_ends_a_sign_in_under_way(browser, session_f
     assert await _count(session_factory, RefreshToken) == 0
 
 
+@pytest.mark.parametrize("way", ["reset", "change"])
+async def test_a_password_change_is_timed_once_the_person_is_locked(browser, session_factory, settings, codes, monkeypatch, way):
+    """Timed earlier, a return code made while it waits for the lock would look newer than the change, and survive."""
+    from app.security.jwt import create_access_token
+    from app.services.token_service import TokenService
+
+    async def reset_mail(self, to, otp):
+        codes.append((to, otp))
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", reset_mail)
+    email = "ada@example.org"
+    user_id, org_id = await _person(session_factory, email, password=True)
+    real, locked = TokenService.lock_user, []
+
+    async def lock_user(self, sent_id):
+        user = await real(self, sent_id)
+        locked.append(utcnow())
+        return user
+
+    monkeypatch.setattr(TokenService, "lock_user", lock_user)
+    if way == "reset":
+        await browser.post("/api/v1/password-reset/request", json={"email": email})
+        r = await browser.post("/api/v1/password-reset/confirm", json={"email": email, "otp": codes[-1][1], "new_password": "AnotherPass1!"})
+    else:
+        access, _ = create_access_token(settings, user_id, email, "admin", org_id, [])
+        r = await browser.post("/api/v1/change-password", json={"current_password": "CorrectPass1!", "new_password": "AnotherPass1!"},
+                               headers={"Authorization": f"Bearer {access}"})
+    assert r.status_code == 200, r.text
+    async with session_factory() as s:
+        assert (await s.scalar(select(Credential.password_changed_at))) >= locked[0]
+
+
 @pytest.mark.parametrize("who", ["operator", "themselves"])
 async def test_turning_a_person_off_ends_their_sign_ins_for_good(browser, session_factory, settings, codes, who):
     """Turning them on again later does not bring an old sign-in back."""
@@ -759,6 +791,34 @@ async def test_a_team_behind_one_network_can_sign_up_together(browser, fake_redi
     assert r.status_code == 429 and "Too many tries" in r.text and len(codes) == 30
 
 
+async def test_invitations_count_towards_the_caps(browser, settings, codes, session_factory, monkeypatch):
+    """Anyone can sign up and then invite, so invitations must not be a way round the caps."""
+    from app.security.jwt import create_access_token
+
+    sent = []
+
+    async def send(self, to, org_name, token):
+        sent.append(to)
+
+    monkeypatch.setattr(EmailService, "send_invitation_email", send)
+    settings.RATE_LIMIT_EMAILS_PER_HOUR = 15
+    user_id, org_id = await _person(session_factory, "ada@example.org")
+    access, _ = create_access_token(settings, user_id, "ada@example.org", "admin", org_id, ["invitations:write"])
+
+    async def invite(email):
+        return await browser.post(f"/api/v1/orgs/{org_id}/invite", json={"email": email, "role": "member"},
+                                  headers={"Authorization": f"Bearer {access}"})
+
+    assert [(await invite("Bob@example.org")).status_code for _ in range(4)] == [200, 200, 200, 429]
+    answers = [await invite(f"p{i}@example.org") for i in range(20)]
+    assert [r.status_code for r in answers] == [200] * 2 + [429] * 18  # a third of all sending, and no more
+    assert "not sent" in answers[-1].json()["error"]["message"] and "within an hour" in answers[-1].json()["error"]["message"]
+    assert len(sent) == 5 and await _count(session_factory, Invitation) == 5  # a refused one leaves nothing behind
+    for i in range(10):  # everyone else's codes still go out, up to the cap for all
+        assert (await _type_address(browser, await _open_from_app(browser), f"c{i}@example.org")).status_code == 200
+    assert (await _type_address(browser, await _open_from_app(browser), "c10@example.org")).status_code == 429
+
+
 async def test_an_address_that_cannot_be_one(browser, codes):
     for email in ("", "ada", "a@b", "a@b.c\r\nBcc: x@y.z", "x" * 330 + "@example.org", "<b>@example.org"):
         r = await _type_address(browser, await _open_from_app(browser), email)
@@ -791,6 +851,13 @@ async def test_a_known_google_person_whose_address_changed(browser, session_fact
     back = _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
     token = (await _exchange(browser, back["code"])).json()["access_token"]
     assert _claims(settings, token)["sub"] == user_id
+
+
+async def test_a_known_google_person_without_an_address(browser, session_factory, settings, google):
+    user_id, _ = await _person(session_factory, "ada@gmail.com", google="g-ada")
+    google.update({"sub": "g-ada"})
+    back = _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
+    assert _claims(settings, (await _exchange(browser, back["code"])).json()["access_token"])["sub"] == user_id
 
 
 async def test_when_google_fails_the_code_goes_to_the_address_typed(browser, google, codes):

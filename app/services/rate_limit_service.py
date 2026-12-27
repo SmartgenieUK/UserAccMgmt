@@ -54,13 +54,15 @@ class RateLimiter:
             raise RateLimitError()
 
 
-async def limit_emails(redis: Redis | None, settings: Settings, normalized_email: str) -> None:
-    """Call before emailing a code. The address's own limit comes first, so what it refuses does not use up the caps."""
+async def limit_emails(redis: Redis | None, settings: Settings, normalized_email: str, invitation: bool = False) -> None:
+    """Call before emailing a code or an invitation. The address's own limit comes first, so what it refuses does not
+    use up the caps. Invitations get a third of the hour, so that they cannot stop everyone else's codes."""
     if not redis:
         return
     limiter = RateLimiter(redis)
     for key, limit, period in (
         (f"email_recipient:{normalized_email}", settings.RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR, 3600),
+        ("emails:invitations", settings.RATE_LIMIT_EMAILS_PER_HOUR // 3 if invitation else 0, 3600),
         ("emails:minute", settings.RATE_LIMIT_EMAILS_PER_MINUTE, 60),
         ("emails:hour", settings.RATE_LIMIT_EMAILS_PER_HOUR, 3600),
     ):
