@@ -124,6 +124,8 @@ def serve() -> None:
     @local.get("/pretend-google/userinfo")
     async def userinfo(authorization: str = Header()):
         who = authorization.removeprefix("Bearer ")
+        if who.startswith("switch"):  # Google comes back as another account than the one typed
+            who = "picked@gmail.com"
         email = who.partition("@")[0] + "@elsewhere.example" if who.startswith("other") else who
         return {"sub": f"pretend-{who}", "email": email, "email_verified": True, "name": "Local Person"}
 

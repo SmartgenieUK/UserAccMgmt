@@ -184,6 +184,12 @@ async def _by_google(c, url, email):
     return await c.get("/signin/google/return", params={"code": "g-code", "state": q["state"][0]})
 
 
+async def _go_on(c, url, r, name):
+    """Google came back as someone other than the address typed: the page names them, and nothing happens until they agree."""
+    assert r.status_code == 200 and f"Continue as {name}" in r.text and "Use another address" in r.text
+    return await c.post("/signin/google/continue", data={"request": _request_id(url)})
+
+
 def _returned(r, to=CALLBACK):
     assert r.status_code == 303, r.text
     assert r.headers["location"].startswith(to + "?")
@@ -928,9 +934,10 @@ async def test_an_address_that_cannot_be_one(browser, codes):
 ])
 async def test_when_googles_word_counts(browser, session_factory, google, answer, trusted):
     google.update({"sub": "g-1", **answer})
-    r = await _by_google(browser, await _open_from_app(browser), "ada@gmail.com")
+    url = await _open_from_app(browser)
+    r = await _by_google(browser, url, "ada@gmail.com")
     if trusted:
-        _returned(r)
+        _returned(r if answer["email"].lower() == "ada@gmail.com" else await _go_on(browser, url, r, answer["email"]))
     else:
         assert r.status_code == 200 and "location" not in r.headers
         assert await _count(session_factory, User) == 0
@@ -939,9 +946,26 @@ async def test_when_googles_word_counts(browser, session_factory, google, answer
 async def test_a_known_google_person_whose_address_changed(browser, session_factory, settings, google):
     user_id, _ = await _person(session_factory, "old@example.org", google="g-1")
     google.update({"sub": "g-1", "email": "new@outlook.com", "email_verified": True})
-    back = _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
+    url = await _open_from_app(browser)
+    back = _returned(await _go_on(browser, url, await _by_google(browser, url, "ada@gmail.com"), "new@outlook.com"))
     token = (await _exchange(browser, back["code"])).json()["access_token"]
     assert _claims(settings, token)["sub"] == user_id
+
+
+async def test_google_cannot_quietly_sign_in_someone_else(browser, session_factory, settings, fake_redis, google):
+    google.update({"sub": "g-other", "email": "other+<b>@gmail.com", "email_verified": True})
+    url = await _open_from_app(browser)
+    r = await _by_google(browser, url, "ada@gmail.com")
+    assert "ada@gmail.com" in r.text and "other+&lt;b&gt;@gmail.com" in r.text and "<b>" not in r.text
+    assert await _count(session_factory, User) == 0 and not [k for k in fake_redis.store if k.startswith("account:return:")]
+    # Only this browser can go on, and starting again with another address forgets the one Google gave.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=ISSUER) as thief:
+        assert (await thief.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400
+    await _type_address(browser, url, "ada@gmail.com")
+    assert (await browser.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400
+    assert await _count(session_factory, User) == 0
+    _returned(await _go_on(browser, url, await _by_google(browser, url, "ada@gmail.com"), "other+&lt;b&gt;@gmail.com"))
+    assert (await browser.post("/signin/google/continue", data={"request": _request_id(url)})).status_code == 400  # once
 
 
 async def test_after_a_google_address_changes(browser, session_factory, settings, google, codes):
@@ -950,7 +974,8 @@ async def test_after_a_google_address_changes(browser, session_factory, settings
         return _claims(settings, (await _signed_in(browser, codes, email))["access_token"])["sub"]
 
     async def by_google():
-        back = _returned(await _by_google(browser, await _open_from_app(browser), "typed@gmail.com"))
+        url = await _open_from_app(browser)
+        back = _returned(await _go_on(browser, url, await _by_google(browser, url, "typed@gmail.com"), "new@example.org"))
         return _claims(settings, (await _exchange(browser, back["code"])).json()["access_token"])["sub"]
 
     first, _ = await _person(session_factory, "old@example.org", google="g-ada", pro=True)
@@ -968,7 +993,8 @@ async def test_after_a_google_address_changes(browser, session_factory, settings
 async def test_a_known_google_person_without_an_address(browser, session_factory, settings, google):
     user_id, _ = await _person(session_factory, "ada@gmail.com", google="g-ada")
     google.update({"sub": "g-ada"})
-    back = _returned(await _by_google(browser, await _open_from_app(browser), "ada@gmail.com"))
+    url = await _open_from_app(browser)
+    back = _returned(await _go_on(browser, url, await _by_google(browser, url, "ada@gmail.com"), "the Google account you picked"))
     assert _claims(settings, (await _exchange(browser, back["code"])).json()["access_token"])["sub"] == user_id
 
 

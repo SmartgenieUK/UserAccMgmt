@@ -107,6 +107,15 @@ def _google_failed_page(settings: Settings, request_id: str, request: dict) -> H
     )
 
 
+def _someone_else_page(settings: Settings, request_id: str, request: dict) -> HTMLResponse:
+    """Never sign anyone in as somebody they did not type without saying so: a browser can reuse the wrong account."""
+    who = escape(request["google"]["email"] or "the Google account you picked")
+    return _page(settings, (
+        f"<p>You typed <strong>{escape(request['email'])}</strong>, but Google signed you in as <strong>{who}</strong>.</p>"
+    ) + _form("/signin/google/continue", request_id, f"<button>Continue as {who}</button>")
+        + f'<p class="note"><a href="/signin?request={escape(request_id)}">Use another address</a></p>')
+
+
 def _go(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -238,4 +247,17 @@ async def google_return(
         request_id, signing_in, url = await service.back_from_google(query.get("state", ""), query.get("code", ""), _browser(request))
     except AppError as exc:
         return _page(settings, _error(_words(exc)), exc.status_code)
-    return _go(url) if url else _google_failed_page(settings, request_id, signing_in)
+    if url:
+        return _go(url)
+    return (_someone_else_page if signing_in.get("google") else _google_failed_page)(settings, request_id, signing_in)
+
+
+@router.post("/signin/google/continue")
+async def google_continue(
+    request: Request, request_id: str = Form("", alias="request"),
+    settings: Settings = Depends(switched_on), service: AccountSignInService = Depends(_service),
+) -> Response:
+    try:
+        return _go(await service.go_on_as_google_says(request_id, await service.open(request_id, _browser(request))))
+    except AppError as exc:
+        return _page(settings, _error(_words(exc)), exc.status_code)

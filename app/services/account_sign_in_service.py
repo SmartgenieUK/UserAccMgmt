@@ -171,7 +171,7 @@ class AccountSignInService:
             email = validate_email(typed.strip(), check_deliverability=False).normalized
         except EmailNotValidError:
             raise SignInError("Please type a full email address.", code="email_invalid")
-        request.update(email=email, google_failed=False)
+        request.update(email=email, google_failed=False, google=None)
         if normalize_email(email).rpartition("@")[2] in GOOGLE_MAIL_DOMAINS and self.google.client_id:
             await self._put("request", request_id, request, REQUEST_SECONDS)
             state = secrets.token_urlsafe(32)
@@ -227,7 +227,8 @@ class AccountSignInService:
         return await self._finish(request_id, user, "email_code")
 
     async def back_from_google(self, state: str, code: str, browser: str) -> tuple[str, dict, str | None]:
-        """(request id, request, return address). No return address: Google did not work, so the page offers a code."""
+        """(request id, request, return address). No return address: Google came back as someone else, and the page asks
+        first (request["google"]); or Google did not work, and the page offers a code."""
         sent = await self._take("google", state)
         if not sent:
             raise SignInError(RUN_OUT, code="request_invalid")
@@ -246,12 +247,26 @@ class AccountSignInService:
             request["google_failed"] = True
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
+        who = {"sub": info.sub, "email": info.email, "name": info.name, "email_verified": info.email_verified}
+        if normalize_email(info.email or "") != normalize_email(request["email"]):
+            request["google"] = who
+            await self._put("request", request_id, request, REQUEST_SECONDS)
+            return request_id, request, None
+        return request_id, request, await self._finish_from_google(request_id, who)
+
+    async def go_on_as_google_says(self, request_id: str, request: dict) -> str:
+        """They typed one address, Google came back with another, and they have now said that is fine."""
+        if not request.get("google"):
+            raise SignInError(RUN_OUT, code="request_invalid")
+        return await self._finish_from_google(request_id, request["google"])
+
+    async def _finish_from_google(self, request_id: str, who: dict) -> str:
         user = await self._person(
             lambda links: links.find_or_create_user(
-                ExternalProvider.GOOGLE, info.sub, info.email, info.name, info.email_verified
+                ExternalProvider.GOOGLE, who["sub"], who["email"], who["name"], who["email_verified"]
             )
         )
-        return request_id, request, await self._finish(request_id, user, "google")
+        return await self._finish(request_id, user, "google")
 
     @property
     def _google_return(self) -> str:

@@ -191,6 +191,7 @@ show the product's name; without them it uses `GOOGLE_CLIENT_ID`),
 `RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes and invitations sent, required while the page is on; keep them under the email service's own limits).
 That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
 
+- Google came back as someone other than the address typed: the page says who, and goes on only when they agree.
 - Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.
 - Everyone gets "too many tries": the caps on all sending are used up. They reopen by themselves.
 - Going back to an earlier version is safe with the database left as it is. That version refuses app refresh tokens,
@@ -259,14 +260,8 @@ UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, 
  WHERE id = :'id' AND normalized_email = :'old' AND is_active;
 ```
 
-7. Only if they proved a Google link that sits on their second account (see the end): move it here. It must say `UPDATE 1`.
-
-```sql
-UPDATE external_identities SET user_id = :'id' WHERE id = :'kept' AND user_id = :'second_id' AND provider = 'google';
-```
-
-8. Close every other way in. A work Google or Microsoft account usually goes with the mailbox, so every link goes, except
-   the one they proved (`:kept`; if there is none, `00000000-0000-0000-0000-000000000000`):
+7. Close every other way in. A work Google or Microsoft account usually goes with the mailbox, so every link goes, except
+   the one they proved in step 3 (`:kept`; if there is none, `00000000-0000-0000-0000-000000000000`):
 
 ```sql
 DELETE FROM external_identities WHERE user_id = :'id' AND id <> :'kept';
@@ -276,7 +271,7 @@ INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid
   jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
 ```
 
-9. Run this. It must show the **new** address. Then type `COMMIT;`, which must answer `COMMIT` with no warning.
+8. Run this. It must show the **new** address. Then type `COMMIT;`, which must answer `COMMIT` with no warning.
 
 ```sql
 SELECT email FROM users WHERE id = :'id';
@@ -287,8 +282,9 @@ SELECT email FROM users WHERE id = :'id';
 
 **C. Check it.**
 
-10. **After 15 minutes**, end what may have slipped in, and run step 1 again. If the address, the links, the members, the
-    invitations or the applications are not as you left them, someone else is in the account: switch it off and investigate.
+9. **After 25 minutes** (by then every code and every portal access from before has run out), end what may have slipped in,
+   and run step 1 again. If the address, the links, the members, the invitations or the applications are not as you left
+   them, someone else is in the account: switch it off and investigate.
 
 ```sql
 BEGIN;
@@ -297,28 +293,35 @@ UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
 COMMIT;
 ```
 
-11. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a
+10. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a
     code. Access already open can last up to an hour.
 
 **The new address already has an account.** Usually it is a second, free one they opened by mistake. Never join two
-accounts. If they proved the new address in step 2, and that account has no paid plan, no other members and nothing they
-want to keep, free its address just before step 6. The first answer must be `UPDATE 1`, or type `ROLLBACK;`. Then `COMMIT;`
+accounts. Only if they proved the new address in step 2, look at that account:
 
 ```sql
+SELECT o.name, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id JOIN organizations o ON o.id = m.org_id
+ WHERE m.org_id IN (SELECT org_id FROM memberships WHERE user_id = :'second_id');
+SELECT product, status, source, current_period_end FROM subscriptions
+ WHERE org_id IN (SELECT org_id FROM memberships WHERE user_id = :'second_id');
+```
+
+If it has a paid plan, other members or anything they want to keep, stop. Otherwise free its address just before step 6. The
+`UPDATE users` must say `UPDATE 1`, or type `ROLLBACK;`. Then type `COMMIT;`, which must answer `COMMIT`.
+
+```sql
+SET idle_in_transaction_session_timeout = '2min';
 BEGIN;
 UPDATE users SET email = 'freed-' || id || '@invalid', normalized_email = 'freed-' || id || '@invalid', is_active = false
  WHERE normalized_email = :'new' AND id = :'second_id';
-DELETE FROM external_identities WHERE user_id = :'second_id' AND id <> :'kept';
+DELETE FROM external_identities WHERE user_id = :'second_id';
 DELETE FROM credentials WHERE user_id = :'second_id';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'second_id';
 INSERT INTO audit_events (id, user_id, action, metadata) VALUES (gen_random_uuid(), :'second_id', 'account_freed',
   jsonb_build_object('by', :'operator', 'agreed_by', :'second_person', 'ticket', :'ticket'));
 ```
 
-If they use Google with the new address, its link sits on that second account. Move it in step 7 only if that account has
-exactly one Google link and they sign in with it at a moment you agree, seen as in step 3, before you free the address.
-Keep the second account's id and this proof in the ticket: once it is freed they cannot sign in there again, so if you have
-to start again, use those.
+Google needs no step of its own: their next Google sign-in at the new address finds the first account by that address.
 
 ### 7.2 Backup Strategy (Azure PostgreSQL)
 
@@ -370,8 +373,8 @@ Signing-key rotation (`RS256`):
 2. Move the current public key to `JWT_PREVIOUS_PUBLIC_KEY_PEM` and its kid to `JWT_PREVIOUS_KID`.
 3. Set `JWT_PRIVATE_KEY_PEM` to the new key and bump `JWT_KID` (e.g. `uam-2`).
 4. Restart the revision. `/.well-known/jwks.json` now lists both kids; tokens minted before the restart
-   verify until they expire (15 minutes).
-5. After the access-token TTL has elapsed, clear the `JWT_PREVIOUS_*` values and restart once more.
+   verify until they expire (15 minutes for the portal, 60 for apps).
+5. After 60 minutes, clear the `JWT_PREVIOUS_*` values and restart once more.
 
 ## 9. Security Operations
 
