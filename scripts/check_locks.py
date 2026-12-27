@@ -4,7 +4,8 @@ their password, their sign-ins or their workspace. SQLite, which the tests use, 
     DATABASE_URL=postgresql+asyncpg://... python scripts/check_locks.py [rounds]
 
 Needs an EMPTY PostgreSQL database that may be wiped: it refuses one that already has people in it. The order to keep is
-written at TokenService.lock_user. Prints one line per pair and exits 1 if any round went wrong.
+written at TokenService.lock_user. Keep rounds to 8 or fewer: a pair's rounds run side by side, each
+with its own person. Prints one line per pair and exits 1 if any round went wrong.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import asyncio
 import collections
 import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,12 +25,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # no
 from app.core.config import get_settings  # noqa: E402
 from app.core.exceptions import AppError  # noqa: E402
 from app.db.base import Base  # noqa: E402
-from app.models import Credential, Membership, User  # noqa: E402
-from app.services import auth_service  # noqa: E402
+from app.models import Credential, ExternalIdentity, Membership, User  # noqa: E402
+from app.models.enums import ExternalProvider  # noqa: E402
+from app.services import auth_service, token_service  # noqa: E402
 from app.services.audit_service import AuditService  # noqa: E402
 from app.services.billing_service import BillingService  # noqa: E402
 from app.services.email_service import EmailService  # noqa: E402
 from app.services.identity_link_service import IdentityLinkService  # noqa: E402
+from app.services.oauth_service import OAuthService  # noqa: E402
 from app.services.removal_service import RemovalService  # noqa: E402
 from app.services.token_service import TokenService  # noqa: E402
 from app.services.user_service import UserService  # noqa: E402
@@ -37,9 +41,9 @@ from app.utils.time import utcnow  # noqa: E402
 settings = get_settings().model_copy(update={"ACCOUNT_RESOURCE": "https://product.example.com"})
 engine = create_async_engine(settings.DATABASE_URL, pool_size=20, connect_args={"server_settings": {"deadlock_timeout": "100ms"}})
 Session = async_sessionmaker(engine, expire_on_commit=False)
-# Passwords are hashed for real elsewhere; here that would only slow the rounds down.
-auth_service.hash_password = lambda password: "h:" + password
-auth_service.verify_password = lambda password, stored: stored == "h:" + password
+# Passwords and tokens are hashed for real elsewhere; here that would only slow the rounds down.
+auth_service.hash_password = token_service.hash_token = lambda secret: "h:" + secret
+auth_service.verify_password = token_service.verify_token = lambda secret, stored: stored == "h:" + secret
 
 
 class Auth(auth_service.AuthService):
@@ -73,6 +77,7 @@ class Person:
             user = await links.find_or_create_by_code(self.email)
             self.id, self.org = user.id, (await links.primary_membership(user)).org_id
             s.add(Credential(user_id=user.id, password_hash="h:old"))
+            s.add(ExternalIdentity(user_id=user.id, provider=ExternalProvider.GOOGLE, provider_user_id=self.email, email=self.email))
             self.portal = await TokenService(s, settings).create_refresh_token(user.id, None, None)
             self.app = await TokenService(s, settings).create_app_refresh_token(user.id, "app")
             await s.commit()
@@ -98,14 +103,17 @@ async def app_renew(p):
         return token
 
 
-async def social(p):
+async def social(p, sub=None):
+    """Google, already linked."""
     async with Session() as s:
-        user = await s.get(User, p.id)
-        membership = await IdentityLinkService(s).primary_membership(user)
-        token = (await TokenService(s, settings).create_pair(user, membership))[1]
-        await AuditService(s, settings).log_event(action="login", user_id=str(p.id), org_id=str(p.org))
-        await s.commit()
-        return token
+        tokens, audit = TokenService(s, settings), AuditService(s, settings)
+        service = OAuthService(s, settings, None, tokens, EmailService(settings), audit)
+        return (await service._sign_in("google", sub or p.email, p.email, None, True))[1]
+
+
+async def social_new(p):
+    """Google, linked now because the address matches."""
+    return await social(p, str(uuid.uuid4()))
 
 
 async def sign_out(p):
@@ -158,7 +166,7 @@ async def tester_code(p):
         await s.commit()
 
 
-GIVES_TOKEN = (sign_in, renew, app_renew, social)
+GIVES_TOKEN = (sign_in, renew, app_renew, social, social_new)
 ENDS_ALL = (reset, change, switch_off, remove)
 
 
@@ -188,7 +196,7 @@ async def one_round(first, second, i):
     if errors:
         return ", ".join(sorted(errors))
     # A social sign-in that finishes after a new password is a new, valid sign-in; after the other two it is not.
-    valid = first is social and second in (reset, change)
+    valid = first in (social, social_new) and second in (reset, change)
     if second in ENDS_ALL and not valid and any([await works(r) for r in results[:2] if isinstance(r, str)]):
         return "A SIGN-IN SURVIVED"
     if second is reset and not isinstance(results[2], AppError):  # refused if the address moved first
@@ -196,6 +204,24 @@ async def one_round(first, second, i):
             if await s.scalar(select(Credential.password_hash).where(Credential.user_id == p.id)) != "h:new":
                 return "THE RESET WAS OVERWRITTEN"
     return "fine"
+
+
+async def address_moves_under(action):
+    """The address change is not finished when the other request comes: it must wait, then find nobody at the old address."""
+    p = await Person().make()
+    async with Session() as s:
+        user = await TokenService(s, settings).lock_user(p.id, new_address=True)
+        user.email = user.normalized_email = "new-" + p.email
+        await s.flush()
+        other = asyncio.create_task(action(p))
+        await asyncio.sleep(0.3)
+        waited = not other.done()
+        await s.commit()
+    await asyncio.gather(other, return_exceptions=True)
+    async with Session() as s:
+        links = await s.scalar(select(func.count()).select_from(ExternalIdentity).where(ExternalIdentity.user_id == p.id))
+        password = await s.scalar(select(Credential.password_hash).where(Credential.user_id == p.id))
+    return "fine" if waited and links == 1 and password == "h:old" else "THE OLD ADDRESS STILL COUNTED"
 
 
 async def main(rounds: int) -> int:
@@ -210,9 +236,13 @@ async def main(rounds: int) -> int:
     wrong = 0
     try:
         for first, second in pairs:
-            seen = collections.Counter([await one_round(first, second, i) for i in range(rounds)])
+            seen = collections.Counter(await asyncio.gather(*[one_round(first, second, i) for i in range(rounds)]))
             wrong += rounds - seen["fine"]
             print(f"{first.__name__} twice with {second.__name__}: {dict(seen)}", flush=True)
+        for action in (reset, social_new):
+            answer = await address_moves_under(action)
+            wrong += answer != "fine"
+            print(f"{action.__name__} while the address moves: {answer}", flush=True)
     finally:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.drop_all)
@@ -222,4 +252,4 @@ async def main(rounds: int) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 12)))
+    sys.exit(asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 6)))

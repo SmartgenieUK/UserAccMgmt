@@ -288,10 +288,17 @@ SELECT email FROM users WHERE id = :'id';
 
 9. **After 25 minutes**, when every code and every portal access from before has run out, look again as in step 1. If the
    address, the links, the members, the invitations or the applications are not as you left them, leave the account off
-   and investigate. Otherwise switch the account on. The first answer must be `UPDATE 1`, or type `ROLLBACK;` and
-   investigate; `COMMIT;` must answer `COMMIT` with no warning.
+   and investigate. The same if this does not say 0, because it means that someone set a password meanwhile:
 
 ```sql
+SELECT count(*) FROM credentials WHERE user_id = :'id';
+```
+
+   Otherwise switch the account on. The first `UPDATE` must answer `UPDATE 1`, or type `ROLLBACK;` and investigate. Then
+   type `COMMIT;`, which must answer `COMMIT` with no warning.
+
+```sql
+SET idle_in_transaction_session_timeout = '2min';
 BEGIN;
 UPDATE users SET is_active = true, updated_at = now() WHERE id = :'id' AND normalized_email = :'new';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';

@@ -14,7 +14,7 @@ from sqlalchemy import func, select, update
 
 from app.models import Credential, ExternalIdentity, Membership, Organization, RefreshToken, Role, User
 from app.models.enums import ExternalProvider
-from app.security.hashing import hash_password
+from app.security.hashing import hash_password, verify_password
 from app.services import oauth_providers
 from app.services.identity_link_service import IdentityLinkService
 from app.utils.time import utcnow
@@ -274,3 +274,30 @@ async def test_an_address_change_under_way_ends_with_a_new_password(fresh_client
     else:
         assert address == EMAIL
         assert r.status_code == 422 and r.json()["error"]["code"] == "email_change_invalid"
+
+
+@pytest.mark.parametrize("meanwhile", [{"normalized_email": "new-address@example.com"}, {"is_active": False}], ids=["moved", "switched off"])
+async def test_a_reset_code_is_for_the_address_it_was_sent_to(fresh_client, session_factory, person, monkeypatch, meanwhile):
+    """The person is looked at again once locked: the account may have changed while the new password was being hashed."""
+    from app.services.email_service import EmailService
+    from app.services.token_service import TokenService
+
+    sent, real = {}, TokenService.lock_user
+
+    async def mail(self, to, otp):
+        sent[to] = otp
+
+    async def changed_meanwhile(self, user_id, **kwargs):
+        async with session_factory() as s:
+            await s.execute(update(User).where(User.id == user_id).values(**meanwhile))
+            await s.commit()
+        return await real(self, user_id, **kwargs)
+
+    monkeypatch.setattr(EmailService, "send_password_reset_email", mail)
+    await fresh_client.post("/api/v1/password-reset/request", json={"email": EMAIL})
+    monkeypatch.setattr(TokenService, "lock_user", changed_meanwhile)
+    r = await fresh_client.post("/api/v1/password-reset/confirm", json={"email": EMAIL, "otp": sent[EMAIL], "new_password": "AnotherPass1!"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "user_not_found"
+    async with session_factory() as s:
+        credential = (await s.execute(select(Credential))).scalar_one()
+        assert verify_password(PASSWORD, credential.password_hash)

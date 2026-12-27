@@ -38,7 +38,10 @@ class IdentityLinkService:
         )
         identity = result.scalar_one_or_none()
         if identity:
-            return await self.session.get(User, identity.user_id)
+            user = await self._locked(User.id == identity.user_id)
+            if user is None:  # removed while we waited
+                raise AuthError("Email not verified", code="identity_link_unverified")
+            return user
 
         user = await self._user_for_address(email, display_name, email_verified)
         self.session.add(
@@ -61,11 +64,18 @@ class IdentityLinkService:
         await self.session.flush()
         return user
 
+    async def _locked(self, condition) -> User | None:
+        """Locked as TokenService.lock_user does, and before anything is written that points at them. If their address is
+        being changed we wait, and then look by the address they have now."""
+        return (
+            await self.session.execute(
+                select(User).where(condition).with_for_update(key_share=True).execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+
     async def _user_for_address(self, email: str, display_name: str | None, email_verified: bool) -> User:
         normalized = normalize_email(email)
-        user = (
-            await self.session.execute(select(User).where(User.normalized_email == normalized))
-        ).scalar_one_or_none()
+        user = await self._locked(User.normalized_email == normalized)
         if user is not None and email_verified is not True:
             # Never attach a new identity to an existing account on an unverified email: that is an
             # account takeover (CR-208 certification F1). The OAuth callback verifies by one-time code first.

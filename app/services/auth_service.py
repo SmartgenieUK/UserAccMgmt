@@ -197,7 +197,10 @@ class AuthService:
             raise ValidationError("User not found", code="user_not_found")
         password_hash = hash_password(new_password)
         # Locked before the change is timed: a sign-in under way is refused only if it is older than the change.
-        await self.token_service.lock_user(user.id)
+        user = await self.token_service.lock_user(user.id)
+        # The code proves this address only, so not if the account moved to another meanwhile, and not for a disabled person.
+        if not user or not user.is_active or user.normalized_email != normalized:
+            raise ValidationError("User not found", code="user_not_found")
         if user.credential:
             user.credential.password_hash = password_hash
             user.credential.password_changed_at = utcnow()
@@ -242,7 +245,7 @@ class AuthService:
         user_id = data.get("user_id") if data else None
         if not user_id or not data.get("asked"):  # a code from a version before this one has no time: ask again
             raise ValidationError("Invalid email change token", code="email_change_invalid")
-        user = await self.token_service.lock_user(uuid.UUID(user_id))
+        user = await self.token_service.lock_user(uuid.UUID(user_id), new_address=True)
         credential = user and await self.session.scalar(select(Credential).where(Credential.user_id == user.id))
         changed = credential and credential.password_changed_at
         # Like every sign-in, it ends when the password is set or changed, or the person is switched off.

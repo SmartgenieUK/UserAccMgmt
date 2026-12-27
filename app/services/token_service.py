@@ -135,7 +135,7 @@ class TokenService:
             raise AuthError("Refresh token expired or revoked", code="refresh_expired")
         return user, successor
 
-    async def lock_user(self, user_id) -> User | None:
+    async def lock_user(self, user_id, *, new_address: bool = False) -> User | None:
         """THE LOCK ORDER, for everything that changes a person or how they sign in: the person first (here), then their
         workspace, then its subscription, then passwords, sign-ins and the rest. Two requests that follow it wait for each
         other; in another order each can hold what the other needs, and PostgreSQL ends one with an error. After changing
@@ -143,10 +143,11 @@ class TokenService:
 
         FOR NO KEY UPDATE: holders exclude each other, but rows that only point at the person (audit, sign-ins) can still
         be written, so a checkout that holds the workspace is not blocked by a sign-in waiting for that workspace.
+        Changing the address needs the full lock, so say so here: strengthening it later could block both.
         """
         return (
             await self.session.execute(
-                select(User).where(User.id == user_id).with_for_update(key_share=True)
+                select(User).where(User.id == user_id).with_for_update(key_share=not new_address)
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
