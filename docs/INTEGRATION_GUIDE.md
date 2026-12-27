@@ -86,6 +86,7 @@ Body: `email`, `password`, optional `org_id`.
 | 401 | `account_locked` | 5 wrong passwords for this email from one network, or 50 from any: locked for 15 minutes, for that network or for everyone. An email with no account gets the same answer. Setting a new password with Forgot password unlocks it at once on the network the person reset it from; social sign-in is not locked | "Too many attempts. Try again in 15 minutes, or reset your password on this device." |
 | 401 | `org_membership_missing` | The person is not in the `org_id` given, or it is switched off. Without `org_id`: they have no active organisation | With `org_id`: sign in without it, or with one from `/api/v1/orgs`. Without: "We couldn't sign you in. Contact support." |
 | 429 | `rate_limited` | More than 10 sign-ins a minute from one network | "Too many attempts. Wait a minute." |
+| 503 | `temporarily_unavailable` | A service UAM depends on is down. Registering, sign-in through any provider, and emailed codes can all answer this; the person did nothing wrong | "Something's wrong on our side. Try again in a minute." |
 
 ## 4. Forgot password
 

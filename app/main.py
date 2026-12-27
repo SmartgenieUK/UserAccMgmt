@@ -3,13 +3,14 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from redis.exceptions import RedisError
 
 from app.api.v1.api import api_router
 from app.api.web import router as web_router
 from app.api.wellknown import router as wellknown_router
 from app.api.webhooks import router as webhooks_router
 from app.core.config import get_settings
-from app.core.exceptions import app_error_handler, AppError
+from app.core.exceptions import app_error_handler, redis_error_handler, AppError
 from app.core.logging import setup_logging
 from app.db.redis import init_redis, close_redis
 from app.middleware.request_id import RequestIdMiddleware
@@ -38,6 +39,7 @@ app = FastAPI(
 )
 
 app.add_exception_handler(AppError, app_error_handler)
+app.add_exception_handler(RedisError, redis_error_handler)
 
 app.add_middleware(RequestIdMiddleware)
 app.add_middleware(LoggingMiddleware)

@@ -150,8 +150,10 @@ Actions:
 
 Symptoms:
 
-- rate-limiting failures or degraded behavior
-- readiness may fail if Redis required
+- `/ready` answers 503, while `/health` still answers 200
+- sign-in, sign-up and emailed codes answer 503 `temporarily_unavailable`
+- renewals, account and billing pages keep working, without the overall request limit
+- the log shows `redis unavailable`; a new replica will not start until Redis is back
 
 Actions:
 
