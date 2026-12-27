@@ -984,6 +984,24 @@ async def test_continue_means_the_person_the_page_named(browser, session_factory
     _returned(await browser.post("/signin/google/continue", data=_agreed(url, second)))
 
 
+async def test_the_page_shows_what_google_said_last(browser, google, codes):
+    """Someone else first and then a failure offers a code, not the first person; the other way round withdraws the code."""
+    url = await _open_from_app(browser)
+    google.update({"sub": "g-first", "email": "first@gmail.com", "email_verified": True})
+    first = await _by_google(browser, url, "ada@gmail.com")
+    sent = parse_qs(urlparse((await _type_address(browser, url, "ada@gmail.com")).headers["location"]).query)["state"][0]
+    second = parse_qs(urlparse((await _type_address(browser, url, "ada@gmail.com")).headers["location"]).query)["state"][0]
+    assert "Continue as" in (await browser.get("/signin/google/return", params={"code": "c", "state": sent})).text
+    google["fail"] = True
+    r = await browser.get("/signin/google/return", params={"code": "c", "state": second})
+    assert "Email a code to ada@gmail.com" in r.text and "first@gmail.com" not in r.text
+    assert (await browser.post("/signin/google/continue", data=_agreed(url, first))).status_code == 400
+    google["fail"] = False
+    third = parse_qs(urlparse((await _type_address(browser, url, "ada@gmail.com")).headers["location"]).query)["state"][0]
+    await browser.get("/signin/google/return", params={"code": "c", "state": third})
+    assert (await browser.post("/signin/send", data={"request": _request_id(url)})).status_code == 400 and codes == []
+
+
 async def test_continue_checks_again_that_google_is_enough(browser, session_factory, google):
     """Someone known only by their Google id, whose link was removed while the page waited."""
     await _person(session_factory, "old@example.org", google="g-1")

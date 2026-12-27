@@ -243,12 +243,13 @@ class AccountSignInService:
         except Exception as exc:  # noqa: BLE001 - any failure at Google's end leads to the same offer
             logger.warning("google sign-in failed: %s", type(exc).__name__)
         who = info and {"sub": info.sub, "email": info.email, "name": info.name, "email_verified": info.email_verified}
-        if not who or not await self._google_is_enough(who):
-            request["google_failed"] = True
+        # A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for.
+        if not who or not (who["email"] and who["email_verified"] or await self._known_to_google(who["sub"])):
+            request.update(google_failed=True, google=None)
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
         if normalize_email(info.email or "") != normalize_email(request["email"]):
-            request["google"] = {**who, "shown": _hash(who["sub"])}
+            request.update(google_failed=False, google={**who, "shown": _hash(who["sub"])})
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
         return request_id, request, await self._finish_from_google(request_id, who)
@@ -260,18 +261,15 @@ class AccountSignInService:
             raise SignInError(RUN_OUT, code="request_invalid")
         return await self._finish_from_google(request_id, request["google"])
 
-    async def _google_is_enough(self, who: dict) -> bool:
-        """A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for."""
-        return bool(who["email"] and who["email_verified"]) or await self._known_to_google(who["sub"])
-
     async def _finish_from_google(self, request_id: str, who: dict) -> str:
-        if not await self._google_is_enough(who):  # no longer: they may have taken minutes to press Continue
-            raise SignInError(RUN_OUT, code="request_invalid")
-        user = await self._person(
-            lambda links: links.find_or_create_user(
-                ExternalProvider.GOOGLE, who["sub"], who["email"], who["name"], who["email_verified"]
+        if who["email"] and who["email_verified"]:
+            user = await self._person(
+                lambda links: links.find_or_create_user(ExternalProvider.GOOGLE, who["sub"], who["email"], who["name"], True)
             )
-        )
+        else:  # only someone whose Google id we still know: their link may have gone while the page waited
+            user = await IdentityLinkService(self.session).find_linked_user(ExternalProvider.GOOGLE, who["sub"])
+            if user is None:
+                raise SignInError(RUN_OUT, code="request_invalid")
         return await self._finish(request_id, user, "google")
 
     @property

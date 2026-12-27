@@ -256,12 +256,12 @@ SELECT created_at, action, metadata FROM audit_events WHERE user_id = :'id' ORDE
 ```sql
 SET idle_in_transaction_session_timeout = '2min';
 BEGIN;
-UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, updated_at = now()
+UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, is_active = false, updated_at = now()
  WHERE id = :'id' AND normalized_email = :'old' AND is_active;
 ```
 
-7. Close every other way in. A work Google or Microsoft account usually goes with the mailbox, so every link goes, except
-   the one they proved in step 3 (`:kept`; if there is none, `00000000-0000-0000-0000-000000000000`):
+7. Close every other way in. The account stays switched off until step 9, so nothing begun earlier can finish. A work
+   Google or Microsoft account usually goes with the mailbox, so every link goes, except the one they proved in step 3 (`:kept`; if there is none, `00000000-0000-0000-0000-000000000000`):
 
 ```sql
 DELETE FROM external_identities WHERE user_id = :'id' AND id <> :'kept';
@@ -282,13 +282,14 @@ SELECT email FROM users WHERE id = :'id';
 
 **C. Check it.**
 
-9. **After 25 minutes** (by then every code and every portal access from before has run out), end what may have slipped in,
-   and run step 1 again. If the address, the links, the members, the invitations or the applications are not as you left
-   them, someone else is in the account: switch it off and investigate.
+9. **After 25 minutes**, when every code and every portal access from before has run out, look again as in step 1. If the
+   address, the links, the members, the invitations or the applications are not as you left them, leave the account off
+   and investigate.
+   Otherwise switch the account on:
 
 ```sql
 BEGIN;
-SELECT id FROM users WHERE id = :'id' FOR NO KEY UPDATE;
+UPDATE users SET is_active = true, updated_at = now() WHERE id = :'id' AND normalized_email = :'new';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
 COMMIT;
 ```
