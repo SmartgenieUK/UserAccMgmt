@@ -67,7 +67,11 @@ async def limit_emails(redis: Redis | None, settings: Settings, normalized_email
         ("emails:hour", settings.RATE_LIMIT_EMAILS_PER_HOUR, 3600),
     ):
         if limit or key.startswith("email_recipient:"):
-            await limiter.hit(key, limit, period)
+            try:
+                await limiter.hit(key, limit, period)
+            except RateLimitError:
+                what = "Invitation" if invitation else "Email"
+                raise RateLimitError(f"{what} not sent: too many emails for now. Please try again within an hour.")
 
 
 def client_address(request: Request) -> str:

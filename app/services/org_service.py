@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.exceptions import ConflictError, RateLimitError, ValidationError
+from app.core.exceptions import ConflictError, ValidationError
 from app.models import Organization, Membership, Invitation, Role
 from app.security.hashing import hash_token, verify_token
 from app.services.email_service import EmailService
@@ -55,10 +55,7 @@ class OrgService:
         return list(result.scalars().all())
 
     async def invite(self, org_id: str, inviter_user_id: str, email: str, role: Role) -> None:
-        try:
-            await limit_emails(self.redis, self.settings, normalize_email(email), invitation=True)
-        except RateLimitError:
-            raise RateLimitError("Invitation not sent: too many emails for now. Please try again within an hour.")
+        await limit_emails(self.redis, self.settings, normalize_email(email), invitation=True)
         secret = secrets.token_urlsafe(32)
         token_hash = hash_token(secret)
         expires_at = utcnow() + timedelta(days=7)

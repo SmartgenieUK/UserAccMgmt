@@ -204,6 +204,59 @@ That Google client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed r
 docker compose exec -T db psql -U authuser -d authdb -c "SELECT email,is_verified,created_at FROM users ORDER BY created_at DESC LIMIT 20;"
 ```
 
+### 7.1a Change a Person's Address by Hand
+
+For someone who can no longer use the mailbox we have on record, or is about to lose it. Whoever holds that mailbox can
+sign in to the account, so do this the same day. It is a change to someone's key: two people should agree on steps 1 and 2.
+
+1. **Be sure it is them.** Best: they write from the address on record. If that mailbox is already gone, they must still be
+   able to sign in another way (Google, or an app still signed in) and show you something from inside the account that was
+   never emailed. A name, a story or an invoice is not proof: whoever has the old mailbox has the invoices too. If you
+   cannot be sure, refuse, and switch the account off instead.
+2. **Be sure the new address is theirs.** They write from it, or answer a mail sent to it.
+3. Take note of the account id. Work in one database transaction, with the old and new address in lower case:
+
+```sql
+BEGIN;
+SELECT id, email, is_active FROM users WHERE normalized_email IN (:'old', :'new') FOR UPDATE;
+SELECT provider, email FROM external_identities WHERE user_id = :'id';
+```
+
+   Go on only if the old address has exactly the account id you noted. If the new address already has an account, type
+   `ROLLBACK;` and see "The new address is taken" below.
+
+```sql
+UPDATE users SET email = :'new', normalized_email = :'new', is_verified = true, updated_at = now()
+ WHERE id = :'id' AND normalized_email = :'old';                       -- must say UPDATE 1
+DELETE FROM credentials WHERE user_id = :'id';                         -- the old mailbox may have set it
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';    -- ends every sign-in
+INSERT INTO audit_events (id, user_id, action, metadata)
+VALUES (gen_random_uuid(), :'id', 'email_changed', '{"by": "operator"}');
+COMMIT;
+```
+
+4. **Wait 10 minutes, then run the `refresh_tokens` line again**, on its own. A sign-in that was half-way can finish in the
+   first five minutes. Codes already sent to the old address need nothing: they no longer lead to this account.
+5. **Other ways in.** A Google link stays if that Google account is still theirs. If the account has an `entra_external`
+   link, whoever holds the old mailbox can still reset that password: change the address in Entra as well, or delete the
+   link here (`DELETE FROM external_identities WHERE user_id = :'id' AND provider = 'entra_external'`).
+6. If they pay, change the address on their Stripe customer, so that receipts follow them.
+7. Tell them it is done, at the new address: sign in with a code there. A password, if they want one, comes from
+   "forgot password". Access already open lasts up to an hour.
+
+**The new address is taken.** Usually it is a second, free account they opened by mistake. Never join two accounts by hand.
+If they confirm that account is theirs, and it has no paid plan, no other members and nothing in it they want, free its
+address first, then start again at step 3:
+
+```sql
+UPDATE users SET email = 'freed-' || id || '@invalid', normalized_email = 'freed-' || id || '@invalid', is_active = false
+ WHERE normalized_email = :'new' AND id = :'second_id';
+UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'second_id';
+```
+
+If it has a Google link, that link must move to the first account, or they will be refused when they use Google:
+`UPDATE external_identities SET user_id = :'id' WHERE user_id = :'second_id'`. In any other case, stop and ask.
+
 ### 7.2 Backup Strategy (Azure PostgreSQL)
 
 Baseline:

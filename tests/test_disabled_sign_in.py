@@ -202,3 +202,35 @@ async def test_a_live_token_with_an_oversized_secret_is_a_401(fresh_client, pers
 async def test_an_oversized_password_is_a_wrong_password(fresh_client, person):
     r = await _login(fresh_client, password="x" * 5000)
     assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_credentials")
+
+
+@pytest.mark.parametrize("what", ["password", "disabled"])
+@pytest.mark.parametrize("way", ["sign in", "change password"])
+async def test_a_password_checked_just_before_a_reset_is_no_use_after_it(fresh_client, session_factory, person, monkeypatch, way, what):
+    """The reset, or the switch-off, finishes between the password check and the lock."""
+    from app.services.token_service import TokenService
+
+    access = (await _login(fresh_client)).json()["access_token"]
+    real, calls = TokenService.lock_user, []
+
+    async def lock_user(self, user_id):
+        if not calls:
+            calls.append(1)
+            async with session_factory() as other:
+                if what == "password":
+                    await other.execute(update(Credential).values(password_hash="set by the reset"))
+                else:
+                    await other.execute(update(User).values(is_active=False))
+                await other.commit()
+        return await real(self, user_id)
+
+    monkeypatch.setattr(TokenService, "lock_user", lock_user)
+    if way == "sign in":
+        r = await _login(fresh_client)
+    else:
+        r = await fresh_client.post("/api/v1/change-password", json={"current_password": PASSWORD, "new_password": "AnotherPass1!"},
+                                    headers={"Authorization": f"Bearer {access}"})
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_credentials" if way == "sign in" else "invalid_password")
+    async with session_factory() as s:
+        stored = await s.scalar(select(Credential.password_hash))
+        assert (stored == "set by the reset") is (what == "password")

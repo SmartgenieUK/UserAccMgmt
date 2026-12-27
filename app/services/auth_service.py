@@ -130,6 +130,8 @@ class AuthService:
             await self._refuse_password(locks, normalized, str(user.id))
 
         await self._clear_password_tries(normalized, address)
+        if not await self._lock_if_password_is_still(user, credential.password_hash):
+            raise AuthError("Invalid credentials", code="invalid_credentials")
         credential.last_login_at = utcnow()
 
         membership = await self._resolve_membership(user.id, org_id)
@@ -208,8 +210,9 @@ class AuthService:
     async def change_password(self, user: User, current_password: str, new_password: str, address: str) -> None:
         await self._check_current_password(user, current_password, address)
         await self.hooks.run_password_policy(new_password)
-        password_hash = hash_password(new_password)
-        await self.token_service.lock_user(user.id)  # before the change is timed, as in a reset
+        checked, password_hash = user.credential.password_hash, hash_password(new_password)
+        if not await self._lock_if_password_is_still(user, checked):
+            raise AuthError("Invalid current password", code="invalid_password")
         user.credential.password_hash = password_hash
         user.credential.password_changed_at = utcnow()
         await self.token_service.revoke_all_tokens_for_user(str(user.id))
@@ -315,6 +318,13 @@ class AuthService:
             await self.audit_service.log_event(action="account_locked", user_id=user_id, metadata={**about, "locked_for": locks})
         await self.session.commit()
         raise AuthError(detail, code=code)
+
+    async def _lock_if_password_is_still(self, user: User, checked_hash: str) -> bool:
+        """False if a reset, or a switch-off, finished after the password was checked. The person is locked before
+        anything about them is changed, here and everywhere else: in another order, two requests can block each other."""
+        locked = await self.token_service.lock_user(user.id)
+        now = await self.session.scalar(select(Credential.password_hash).where(Credential.user_id == user.id))
+        return locked is not None and locked.is_active and now == checked_hash
 
     async def _check_current_password(self, user: User, password: str, address: str) -> None:
         """A signed-in person's password, counted with sign-in tries, so a stolen login cannot be used to guess it."""
