@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 import jwt
 
@@ -61,6 +62,28 @@ def create_client_access_token(
         "exp": int(expires.timestamp()),
     }
     return _encode(settings, payload), int(settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+
+
+ACCOUNT_TOKEN_SECONDS = 3600
+
+
+def create_account_token(settings: Settings, user_id: str, client_id: str) -> tuple[str, int]:
+    """An app's token: who, for which app, good at ACCOUNT_RESOURCE only. Its issuer and audience are not the ones
+    decode_access_token accepts, so our own routes refuse it."""
+    now = int(utcnow().timestamp())
+    ring = get_keyring(settings)
+    payload = {
+        "iss": settings.ACCOUNT_ISSUER,
+        "aud": settings.ACCOUNT_RESOURCE,
+        "sub": user_id,
+        "client_id": client_id,
+        "scp": "mcp.access",
+        "iat": now,
+        "exp": now + ACCOUNT_TOKEN_SECONDS,
+        "jti": uuid.uuid4().hex,
+    }
+    token = jwt.encode(payload, ring.private_key, algorithm="RS256", headers={"kid": ring.kid, "typ": "at+jwt"})
+    return token, ACCOUNT_TOKEN_SECONDS
 
 
 def decode_access_token(settings: Settings, token: str) -> dict:

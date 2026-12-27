@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import uuid
 
 from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy import select
@@ -32,7 +33,7 @@ async def entitlement_by_subject(
 ) -> dict:
     """Service-to-service: what has the person linked to this Entra oid paid for (CR-208 work item C).
 
-    DevGenie's server calls this with a verified sign-in's `oid`. Unset DEVGENIE_SERVICE_SECRET -> 404 to
+    DevGenie's server calls this with a verified sign-in's `oid`; for provider "uam" that is our own user id. Unset DEVGENIE_SERVICE_SECRET -> 404 to
     everyone; a wrong or missing secret -> 401 with no detail (constant-time compare). An oid with no
     entra_external link (or a deactivated user) -> 404; this path never creates a user. Tier/status/expiry come from
     EntitlementService.resolve on the person's primary org; account_id is the person's UAM user id, so each
@@ -46,17 +47,22 @@ async def entitlement_by_subject(
     if not hmac.compare_digest((x_service_secret or "").encode(), expected.encode()):
         raise AuthError()
 
-    link_provider = _PROVIDERS.get(provider)
-    if link_provider is None:
-        raise NotFoundError()
-    identity = (
-        await session.execute(
-            select(ExternalIdentity).where(
-                ExternalIdentity.provider == link_provider, ExternalIdentity.provider_user_id == oid
+    if provider == "uam":  # our own sign-in page: the token already names the person by our id
+        try:
+            user = await session.get(User, uuid.UUID(oid))
+        except ValueError:
+            raise NotFoundError()
+    elif provider in _PROVIDERS:
+        identity = (
+            await session.execute(
+                select(ExternalIdentity).where(
+                    ExternalIdentity.provider == _PROVIDERS[provider], ExternalIdentity.provider_user_id == oid
+                )
             )
-        )
-    ).scalar_one_or_none()
-    user = await session.get(User, identity.user_id) if identity else None
+        ).scalar_one_or_none()
+        user = await session.get(User, identity.user_id) if identity else None
+    else:
+        raise NotFoundError()
     if user is not None and not user.is_active:
         user = None  # a deactivated account answers like an unknown one — never a paid tier
     membership = await IdentityLinkService(session).primary_membership(user) if user else None

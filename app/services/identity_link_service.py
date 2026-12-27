@@ -40,6 +40,28 @@ class IdentityLinkService:
         if identity:
             return await self.session.get(User, identity.user_id)
 
+        user = await self._user_for_address(email, display_name, email_verified)
+        self.session.add(
+            ExternalIdentity(
+                user_id=user.id,
+                provider=provider,
+                provider_user_id=provider_user_id,
+                email=email,
+            )
+        )
+        await self._ensure_personal_org(user)
+        await self.session.flush()
+        return user
+
+    async def find_or_create_by_code(self, email: str) -> User:
+        """The person who has just proved, with an emailed code, that this mailbox is theirs. There is nothing to
+        link: the mailbox is the key."""
+        user = await self._user_for_address(email, None, True)
+        await self._ensure_personal_org(user)
+        await self.session.flush()
+        return user
+
+    async def _user_for_address(self, email: str, display_name: str | None, email_verified: bool) -> User:
         normalized = normalize_email(email)
         user = (
             await self.session.execute(select(User).where(User.normalized_email == normalized))
@@ -64,17 +86,6 @@ class IdentityLinkService:
             # account-takeover). delete-orphan on the credential relationship removes it on flush.
             user.is_verified = True
             user.credential = None
-
-        self.session.add(
-            ExternalIdentity(
-                user_id=user.id,
-                provider=provider,
-                provider_user_id=provider_user_id,
-                email=email,
-            )
-        )
-        await self._ensure_personal_org(user)
-        await self.session.flush()
         return user
 
     async def find_linked_user(self, provider: ExternalProvider, provider_user_id: str) -> User | None:

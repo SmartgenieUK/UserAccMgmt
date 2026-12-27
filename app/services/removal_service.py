@@ -152,8 +152,6 @@ class RemovalService:
             raise RemovalRefusal("product_ambiguous")
         if products != {product} or apps:
             raise RemovalRefusal("other_product")
-        if any(link.provider != ExternalProvider.ENTRA_EXTERNAL for link in links):
-            raise RemovalRefusal("identity_ambiguous")
         entitlement = await self.entitlements.resolve(str(org.id), product)
         if entitlement.tier != "lite":
             raise RemovalRefusal("paid_plan")
@@ -163,6 +161,8 @@ class RemovalService:
             raise RemovalRefusal("stripe_customer_exists")
 
     async def _discover(self, user, links):
+        # Google and Microsoft links are only rows of ours, deleted with the person. Entra is asked about its own ids.
+        links = [link for link in links if link.provider == ExternalProvider.ENTRA_EXTERNAL]
         if links and self.settings.REMOVAL_GRAPH_TENANT_ID != self.settings.ENTRA_TENANT_ID:
             raise RemovalRefusal("identity_ambiguous")
         try:

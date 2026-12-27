@@ -10,6 +10,7 @@ from app.core.exceptions import ValidationError
 from app.db.session import get_session
 from app.schemas.auth import OAuthAuthorizeResponse, OAuthCallbackRequest, OAuthVerifyRequest
 from app.schemas.token import TokenPair
+from app.services.account_sign_in_service import AccountSignInService
 from app.services.oauth_service import OAuthService, VerificationRequired
 from app.services.token_service import TokenService
 from app.services.email_service import EmailService
@@ -33,6 +34,9 @@ async def oauth_authorize(
     settings=Depends(get_settings),
     registry=Depends(get_registry),
 ):
+    if provider == "account" and settings.ACCOUNT_ISSUER:  # our own sign-in page
+        url, state = await AccountSignInService(session, settings, request.app.state.redis).start_from_portal()
+        return OAuthAuthorizeResponse(authorization_url=url, state=state)
     registry.register_oauth_provider(GoogleProvider(settings))
     registry.register_oauth_provider(MicrosoftProvider(settings))
     if settings.ENTRA_TENANT_DOMAIN and settings.ENTRA_CLIENT_ID:
@@ -64,6 +68,11 @@ async def oauth_callback(
     settings=Depends(get_settings),
     registry=Depends(get_registry),
 ):
+    if provider == "account" and settings.ACCOUNT_ISSUER:
+        access, refresh, expires_in = await AccountSignInService(
+            session, settings, request.app.state.redis
+        ).finish_for_portal(data.code, data.state)
+        return TokenPair(access_token=access, refresh_token=refresh, expires_in=expires_in)
     registry.register_oauth_provider(GoogleProvider(settings))
     registry.register_oauth_provider(MicrosoftProvider(settings))
     if settings.ENTRA_TENANT_DOMAIN and settings.ENTRA_CLIENT_ID:

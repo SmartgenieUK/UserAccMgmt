@@ -27,7 +27,7 @@ SUB = "google-sub-1"
 @pytest.fixture()
 def provider(monkeypatch):
     """The provider's HTTP client is faked; UAM's own parsing and routes are real."""
-    answer = {"sub": SUB, "email": EMAIL, "email_verified": True}
+    answer = {"sub": SUB, "email": EMAIL, "email_verified": True, "hd": EMAIL.partition("@")[2]}
 
     class Resp:
         def raise_for_status(self):

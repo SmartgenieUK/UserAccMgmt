@@ -30,13 +30,6 @@ UNAVAILABLE = {"error": {"code": "temporarily_unavailable", "message": "Temporar
 REFUSES = "redis://127.0.0.1:1"
 
 
-@pytest.fixture(autouse=True)
-def redis_was_up(monkeypatch):
-    """Each test starts, and leaves the next one, with no outage remembered."""
-    monkeypatch.setattr("app.middleware.rate_limit._skip_redis_until", 0.0, raising=False)
-    monkeypatch.setattr("app.middleware.rate_limit._while_redis_is_down", InMemoryRateLimiter())
-
-
 async def _use(monkeypatch, url):
     """Connect as start-up does, with the start-up check passing, so the outage comes afterwards."""
 

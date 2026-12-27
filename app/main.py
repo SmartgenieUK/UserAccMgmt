@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from redis.exceptions import RedisError
 
 from app.api.v1.api import api_router
+from app.api.account import router as account_router
 from app.api.web import router as web_router
 from app.api.wellknown import router as wellknown_router
 from app.api.webhooks import router as webhooks_router
@@ -60,6 +61,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(account_router)
 app.include_router(web_router)
 app.include_router(wellknown_router)
 app.include_router(webhooks_router)

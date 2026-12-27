@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import uuid
 from datetime import timedelta
 
@@ -8,12 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.exceptions import AuthError
-from app.models import RefreshToken
+from app.models import Membership, RefreshToken, User
 from app.security.hashing import hash_token, verify_token
 from app.security.jwt import create_access_token
-from app.security.permissions import PLATFORM_ADMIN
+from app.security.permissions import PLATFORM_ADMIN, resolve_scopes
 from app.utils.security import generate_token_secret, split_token
 from app.utils.time import utcnow
+
+
+# An app's sign-in ends after this long unused. A token already swapped still answers with the same next one for a
+# minute, because two processes can share a sign-in, or one can stop before it has saved the answer.
+APP_REFRESH_DAYS = 90
+APP_REPEAT_SECONDS = 60
 
 
 class TokenService:
@@ -35,6 +44,16 @@ class TokenService:
         )
         return token, expires_in
 
+    async def create_pair(self, user: User, membership: Membership) -> tuple[str, str, int]:
+        access_token, expires_in = await self.create_access_token(
+            user_id=str(user.id),
+            email=user.email,
+            role=membership.role.value,
+            org_id=str(membership.org_id),
+            scopes=resolve_scopes(membership.role),
+        )
+        return access_token, await self.create_refresh_token(str(user.id), None, None), expires_in
+
     async def create_refresh_token(self, user_id: str, ip: str | None, user_agent: str | None) -> str:
         token_id = uuid.uuid4()
         secret = generate_token_secret(32)
@@ -52,7 +71,8 @@ class TokenService:
         await self.session.flush()
         return f"{token_id}.{secret}"
 
-    async def verify_refresh_token(self, token: str) -> RefreshToken:
+    async def _find(self, token: str, client_id: str | None) -> RefreshToken:
+        """The row for this token, in date and never ended. An app's token is no use to the portal, nor the reverse."""
         try:
             token_id_str, secret = split_token(token)
             token_id = uuid.UUID(token_id_str)
@@ -60,13 +80,64 @@ class TokenService:
             raise AuthError("Invalid refresh token", code="refresh_invalid")
         result = await self.session.execute(select(RefreshToken).where(RefreshToken.id == token_id))
         refresh = result.scalar_one_or_none()
-        if not refresh:
+        if not refresh or refresh.client_id != client_id:
             raise AuthError("Invalid refresh token", code="refresh_invalid")
         if refresh.revoked_at is not None or refresh.expires_at <= utcnow():
             raise AuthError("Refresh token expired or revoked", code="refresh_expired")
-        if not verify_token(secret, refresh.token_hash):
+        if not verify_token(self._app_secret(secret) if client_id else secret, refresh.token_hash):
             raise AuthError("Invalid refresh token", code="refresh_invalid")
         return refresh
+
+    async def verify_refresh_token(self, token: str) -> RefreshToken:
+        return await self._find(token, None)
+
+    def _keyed(self, purpose: str, value: str) -> bytes:
+        return hmac.new(self.settings.SECRET_KEY.encode(), f"{purpose}:{value}".encode(), hashlib.sha512).digest()
+
+    def _app_secret(self, secret: str) -> str:
+        """What is hashed for an app's token. A version of this service from before app tokens hashes the bare secret,
+        so it can never match one, whatever its holder sends: only the server can make this value."""
+        return self._keyed("app-refresh", secret).hex()
+
+    async def create_app_refresh_token(self, user_id: uuid.UUID, client_id: str, token: str | None = None) -> str:
+        token = token or f"{uuid.uuid4()}.{generate_token_secret(32)}"
+        token_id, secret = split_token(token)
+        self.session.add(RefreshToken(
+            id=uuid.UUID(token_id), user_id=user_id, token_hash=hash_token(self._app_secret(secret)), client_id=client_id,
+            resource=self.settings.ACCOUNT_RESOURCE, expires_at=utcnow() + timedelta(days=APP_REFRESH_DAYS),
+        ))
+        await self.session.flush()
+        return token
+
+    async def rotate_app_refresh_token(self, token: str, client_id: str) -> tuple[User, str]:
+        """Swap an app's token for its one successor. The successor is worked out from the token itself, so asking
+        again gives the same one without our keeping it in a readable form."""
+        refresh = await self._find(token, client_id)
+        # The person's row is locked first, here and in revoke_all_tokens_for_user, so ending every sign-in cannot
+        # miss a successor that is being made at the same moment.
+        user = await self._lock_user(refresh.user_id)
+        if user is None or not user.is_active:
+            raise AuthError("Invalid refresh token", code="refresh_invalid")
+        await self.session.refresh(refresh)
+        if refresh.revoked_at is not None or refresh.resource != self.settings.ACCOUNT_RESOURCE:
+            raise AuthError("Invalid refresh token", code="refresh_invalid")
+        digest = self._keyed("next-refresh", token)
+        secret = base64.urlsafe_b64encode(digest[16:48]).rstrip(b"=").decode()
+        successor = f"{uuid.UUID(bytes=digest[:16], version=4)}.{secret}"
+        now = utcnow()
+        if refresh.rotated_at is None:
+            refresh.rotated_at = refresh.last_used_at = now
+            await self.create_app_refresh_token(refresh.user_id, client_id, successor)
+        elif refresh.rotated_at < now - timedelta(seconds=APP_REPEAT_SECONDS):
+            raise AuthError("Refresh token expired or revoked", code="refresh_expired")
+        return user, successor
+
+    async def _lock_user(self, user_id) -> User | None:
+        return (
+            await self.session.execute(
+                select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
 
     async def rotate_refresh_token(self, token: str, ip: str | None, user_agent: str | None) -> str:
         refresh = await self.verify_refresh_token(token)
@@ -84,6 +155,7 @@ class TokenService:
         )
 
     async def revoke_all_tokens_for_user(self, user_id: str) -> None:
+        await self.session.execute(select(User.id).where(User.id == user_id).with_for_update())
         await self.session.execute(
             update(RefreshToken).where(RefreshToken.user_id == user_id).values(revoked_at=utcnow())
         )

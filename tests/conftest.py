@@ -36,6 +36,7 @@ from app.db.session import get_session
 from app.main import app
 from app.models.plan import Plan, DEFAULT_PLANS
 from app.services.email_service import EmailService
+from app.services.rate_limit_service import InMemoryRateLimiter
 
 get_settings.cache_clear()
 
@@ -82,6 +83,13 @@ class FakePipeline:
     async def execute(self):
         self.redis.store.setdefault(self.key, str(self.value))
         return [None, await self.redis.incr(self.key)]
+
+
+@pytest.fixture(autouse=True)
+def redis_was_up(monkeypatch):
+    """Each test starts, and leaves the next one, with no outage remembered."""
+    monkeypatch.setattr("app.middleware.rate_limit._skip_redis_until", 0.0)
+    monkeypatch.setattr("app.middleware.rate_limit._while_redis_is_down", InMemoryRateLimiter())
 
 
 @pytest.fixture()

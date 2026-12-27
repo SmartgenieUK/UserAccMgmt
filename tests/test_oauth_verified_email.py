@@ -126,7 +126,8 @@ async def _links(db_session, sub=ATTACKER_SUB):
         ({"sub": "s", "email": VICTIM, "email_verified": "true"}, False),  # a string is not the boolean
         ({"sub": "s", "email": VICTIM, "email_verified": 1}, False),
         ({"sub": "s", "email": VICTIM, "email_verified": False}, False),
-        ({"sub": "s", "email": VICTIM, "email_verified": True}, True),
+        ({"sub": "s", "email": VICTIM, "email_verified": True}, False),  # Google does not run this mailbox
+        ({"sub": "s", "email": VICTIM, "email_verified": True, "hd": "example.com"}, True),
     ],
 )
 async def test_email_verified_is_true_only_for_literal_boolean_true(userinfo, data, verified):
@@ -184,7 +185,7 @@ async def test_missing_email_is_refused(client, db_session, fake_redis, userinfo
 
 async def test_literal_true_signs_in_directly(client, db_session, fake_redis, userinfo, sent_otps):
     victim = await _victim(db_session)
-    userinfo.update({"sub": "google-sub-real", "email": VICTIM, "email_verified": True})
+    userinfo.update({"sub": "google-sub-real", "email": VICTIM, "email_verified": True, "hd": "example.com"})
     r = await _callback(client, fake_redis)
     assert r.status_code == 200, r.text
     assert r.json()["access_token"]
@@ -384,7 +385,7 @@ async def test_audit_completed_records_joined_or_created(fresh_client, session_f
 # BRIEF-183 U4: direct/linked and Redis pending flows, durable prefill and completed-choice isolation.
 @pytest.mark.parametrize("verified", [True, False])
 async def test_u4_drop_pending_prefill_hints_survive_fresh_requests(fresh_client, session_factory, fake_redis, userinfo, sent_otps, verified):
-    userinfo.update({"sub": "prefill-sub", "email": "prefill@example.com", "email_verified": verified,
+    userinfo.update({"sub": "prefill-sub", "email": "prefill@example.com", "email_verified": verified, "hd": "example.com",
                      "given_name": "Ada", "family_name": "Lovelace", "job_title": "Mathematician"})
     r = await _callback(fresh_client, fake_redis)
     if not verified:
@@ -434,7 +435,7 @@ async def test_u4_overwrite_completed_profile_and_fill_only_unset_fields(client,
     {"given_name": "X\nY", "family_name": "X\x00Y", "job_title": "X\tY"},
 ])
 async def test_u4_invalid_prefill_never_blocks_login_or_completes_profile(client, db_session, fake_redis, userinfo, hints):
-    userinfo.update({"sub": "bad-hint-sub", "email": "bad-hint@example.com", "email_verified": True, **hints})
+    userinfo.update({"sub": "bad-hint-sub", "email": "bad-hint@example.com", "email_verified": True, "hd": "example.com", **hints})
     r = await _callback(client, fake_redis)
     assert r.status_code == 200, r.text
     row = (await db_session.execute(select(User).where(User.normalized_email == "bad-hint@example.com"))).scalar_one()

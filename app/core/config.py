@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -71,6 +72,15 @@ class Settings(BaseSettings):
     # a request, or in the applications table (any org admin can edit that), is never used.
     OAUTH_APP_REDIRECT_URIS: dict[str, str] = {}
 
+    # Our own sign-in page, for the portal and for apps that hold no secret. ACCOUNT_ISSUER, the https address the page
+    # is served on, switches it on; unset, nothing changes. It must differ from JWT_ISSUER, so that neither kind of
+    # token is ever taken for the other.
+    ACCOUNT_ISSUER: str | None = None
+    ACCOUNT_RESOURCE: str | None = None  # the one address the app's tokens are good for (their audience)
+    ACCOUNT_CLIENTS: dict[str, str] = {}  # client id -> the one exact address its sign-ins return to, as JSON
+    ACCOUNT_PORTAL_REDIRECT_URI: str | None = None
+    ACCOUNT_CODE_FALLBACK: bool = True  # offer an emailed code when Google does not work for someone
+
     # Entra custom-claims-provider (W3). ENTRA_ISSUER selects the tenant type as config, not code:
     # workforce = https://login.microsoftonline.com/{tenant}/v2.0, external = https://<dom>.ciamlogin.com/{tenant}/v2.0.
     ENTRA_TENANT_ID: str | None = None
@@ -108,6 +118,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_RESET_PER_HOUR: int = 5
     RATE_LIMIT_GLOBAL_PER_MINUTE: int = 60
     RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR: int = 3
+    # All emailed codes together, so that we stay inside the email service's allowance. 0 = no cap.
+    RATE_LIMIT_EMAILS_PER_MINUTE: int = 0
+    RATE_LIMIT_EMAILS_PER_HOUR: int = 0
 
     LOCKOUT_THRESHOLD: int = 5
     LOCKOUT_DURATION_MINUTES: int = 15
@@ -210,6 +223,20 @@ class Settings(BaseSettings):
             raise ValueError("JWT_ALGORITHM must be HS256 or RS256")
         if self.JWT_ALGORITHM == "RS256" and not self.JWT_PRIVATE_KEY_PEM:
             raise ValueError("JWT_PRIVATE_KEY_PEM is required when JWT_ALGORITHM=RS256")
+        return self
+
+    @model_validator(mode="after")
+    def _check_account(self):
+        if not self.ACCOUNT_ISSUER:
+            return self
+        if self.JWT_ALGORITHM != "RS256":
+            raise ValueError("ACCOUNT_ISSUER needs JWT_ALGORITHM=RS256")
+        if not re.fullmatch(r"https://[^/?#\s]+|http://localhost(:\d+)?", self.ACCOUNT_ISSUER):
+            raise ValueError("ACCOUNT_ISSUER must be an https address with no path")
+        if self.ACCOUNT_ISSUER == (self.JWT_ISSUER or self.PUBLIC_BASE_URL).rstrip("/"):
+            raise ValueError("ACCOUNT_ISSUER must differ from JWT_ISSUER")
+        if not self.ACCOUNT_RESOURCE or self.ACCOUNT_RESOURCE == self.JWT_AUDIENCE:
+            raise ValueError("ACCOUNT_RESOURCE is required with ACCOUNT_ISSUER and must differ from JWT_AUDIENCE")
         return self
 
 

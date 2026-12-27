@@ -25,7 +25,7 @@ from app.services.oauth_service import MAX_VERIFY_ATTEMPTS
 from app.utils.security import normalize_email
 from app.utils.time import utcnow
 from app.services.org_service import available_slug
-from app.services.rate_limit_service import RateLimiter, count_hit
+from app.services.rate_limit_service import count_hit, limit_emails
 
 logger = logging.getLogger("app.auth")
 
@@ -57,7 +57,7 @@ class AuthService:
 
         await self.hooks.run_email_domain_checks(email)
         await self.hooks.run_password_policy(password)
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
 
         user = User(
             email=email,
@@ -93,7 +93,7 @@ class AuthService:
         user = result.scalar_one_or_none()
         if not user or user.is_verified:
             return  # Silent return to avoid user enumeration
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         await self._store_otp(normalized, otp, "email_verify")
         await self.session.commit()
@@ -178,7 +178,7 @@ class AuthService:
         user = result.scalar_one_or_none()
         if not user:
             return
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         await self._store_otp(normalized, otp, "password_reset")
         await self.session.commit()
@@ -220,7 +220,7 @@ class AuthService:
             raise ConflictError("Email already in use", code="email_exists")
 
         await self.hooks.run_email_domain_checks(new_email)
-        await self._enforce_recipient_rate_limit(normalized)
+        await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         # Store OTP keyed by new email, with user_id in the value for lookup
         await self._store_otp(normalized, otp, "email_change", extra={"user_id": str(user.id), "new_email": new_email})
@@ -354,17 +354,6 @@ class AuthService:
             raise ValidationError("Invalid or expired code", code="otp_invalid")
         if return_data:
             return data
-
-    async def _enforce_recipient_rate_limit(self, normalized_email: str) -> None:
-        """Rate-limit outbound emails per recipient address to prevent abuse."""
-        if not self.redis:
-            return
-        limiter = RateLimiter(self.redis)
-        await limiter.hit(
-            f"email_recipient:{normalized_email}",
-            self.settings.RATE_LIMIT_EMAIL_PER_RECIPIENT_PER_HOUR,
-            3600,
-        )
 
     async def _create_default_org(self, user: User, org_name: str | None) -> Organization:
         name = org_name or f"{user.display_name or user.email}'s Org"
