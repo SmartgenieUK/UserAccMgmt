@@ -198,6 +198,7 @@ async def main(rounds: int) -> int:
             sys.exit("This database already has people in it. Use an empty one.")
     pairs = [(a, b) for a in GIVES_TOKEN for b in (*ENDS_ALL, checkout, tester_code, sign_out)]
     pairs += [(a, b) for i, a in enumerate(ENDS_ALL) for b in (*ENDS_ALL[:i], checkout, tester_code)]
+    pairs += [(checkout, tester_code)]
     wrong = 0
     try:
         for first, second in pairs:

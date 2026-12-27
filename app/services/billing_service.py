@@ -147,7 +147,7 @@ class BillingService:
     # additionally protect one use per user and per org across different memberships.
     async def _tester_lock(self, user_id, org_id):
         await self.session.execute(
-            select(User).where(User.id == user_id).with_for_update()
+            select(User).where(User.id == user_id).with_for_update(key_share=True)  # as TokenService.lock_user
             .execution_options(populate_existing=True)
         )
         return await self._lock(org_id, "devgenie")
