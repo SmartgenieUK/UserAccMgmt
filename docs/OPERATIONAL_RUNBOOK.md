@@ -152,7 +152,7 @@ Symptoms:
 
 - `/api/v1/ready` answers 503, while `/api/v1/health` still answers 200. Azure's own probes only check that the port is open, so Azure shows the app as healthy
 - sign-in, sign-up, emailed codes, app credentials, and changing a password or email answer 503 `temporarily_unavailable`
-- renewals, account and billing pages keep working, and the overall request limit is counted in memory; if Redis hangs rather than refuses, each request also waits a few seconds
+- renewals, account and billing pages keep working, and the overall request limit is counted in memory; if Redis hangs rather than refuses, a request waits at most a quarter of a second for that count, and for the next 5 seconds the others skip it. Sign-in and codes wait up to 2 seconds for each Redis step before their 503
 - the log shows `redis unavailable`
 - do not restart the app or start a new revision: neither can start until Redis is back, and there is only one replica
 

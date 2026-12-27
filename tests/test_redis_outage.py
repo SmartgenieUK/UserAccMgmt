@@ -30,6 +30,13 @@ UNAVAILABLE = {"error": {"code": "temporarily_unavailable", "message": "Temporar
 REFUSES = "redis://127.0.0.1:1"
 
 
+@pytest.fixture(autouse=True)
+def redis_was_up(monkeypatch):
+    """Each test starts, and leaves the next one, with no outage remembered."""
+    monkeypatch.setattr("app.middleware.rate_limit._skip_redis_until", 0.0, raising=False)
+    monkeypatch.setattr("app.middleware.rate_limit._while_redis_is_down", InMemoryRateLimiter())
+
+
 async def _use(monkeypatch, url):
     """Connect as start-up does, with the start-up check passing, so the outage comes afterwards."""
 
@@ -90,7 +97,6 @@ async def test_a_stolen_login_cannot_guess_the_password(fresh_client, person, mo
 
 
 async def test_the_overall_limit_still_counts(client, monkeypatch):
-    monkeypatch.setattr("app.middleware.rate_limit._while_redis_is_down", InMemoryRateLimiter())
     await _use(monkeypatch, REFUSES)
     limit = get_settings().RATE_LIMIT_GLOBAL_PER_MINUTE
     got = [(await client.get("/api/v1/health", headers={"X-Forwarded-For": "203.0.113.7"})).status_code for _ in range(limit + 1)]
@@ -227,8 +233,9 @@ async def test_not_ready(client, monkeypatch):
     assert (r.status_code, r.json()) == (503, UNAVAILABLE)
 
 
-async def test_a_silent_redis_is_given_up_on(client, monkeypatch):
-    """Without a time limit, a Redis that takes the connection and never answers would hang every request."""
+@pytest.fixture
+async def silent_redis(monkeypatch):
+    """A Redis that takes the connection and never answers."""
 
     async def silent(reader, writer):
         await reader.read()
@@ -236,11 +243,52 @@ async def test_a_silent_redis_is_given_up_on(client, monkeypatch):
 
     server = await asyncio.start_server(silent, "127.0.0.1", 0)
     await _use(monkeypatch, f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}")
-    started = time.monotonic()
-    assert (await client.get("/api/v1/health")).status_code == 200
-    assert 1.5 < time.monotonic() - started < 10
+    yield
     await app.state.redis.close()
     server.close()
+
+
+async def _timed(request):
+    started = time.monotonic()
+    return await request, time.monotonic() - started
+
+
+async def test_a_silent_redis_does_not_make_devgenie_give_up(client, silent_redis):
+    """DevGenie gives its whole account lookup 2 seconds. After one short wait the next requests do not wait at all."""
+    lookup = "/internal/entitlements/by-subject?provider=entra&oid=o&product=devgenie"
+    r, took = await _timed(client.get(lookup))
+    assert r.status_code == 404 and took < 1  # 404: no service secret is set here
+    r, took = await _timed(client.get(lookup))
+    assert r.status_code == 404 and took < 0.1
+
+
+async def test_sign_in_stays_closed_while_redis_is_silent(fresh_client, person, silent_redis):  # noqa: F811
+    for _ in range(2):  # the second one skips the overall limit's wait, never sign-in's own count
+        r, took = await _timed(fresh_client.post("/api/v1/login", json={"email": EMAIL, "password": PASSWORD}))
+        assert (r.status_code, r.json()) == (503, UNAVAILABLE)
+        assert took < 4
+
+
+async def test_the_overall_limit_goes_back_to_redis(client, fake_redis, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("app.middleware.rate_limit.time", SimpleNamespace(monotonic=lambda: now[0]))
+    await _use(monkeypatch, REFUSES)
+    await client.get("/api/v1/health")
+    app.state.redis = fake_redis
+    counted = []
+    execute = FakePipeline.execute
+
+    async def counting(self):
+        counted.append(1)
+        return await execute(self)
+
+    monkeypatch.setattr(FakePipeline, "execute", counting)
+    now[0] += 4
+    await client.get("/api/v1/health")
+    assert not counted
+    now[0] += 2
+    await client.get("/api/v1/health")
+    assert counted
 
 
 async def test_a_count_gets_its_end_time_in_the_same_step():
