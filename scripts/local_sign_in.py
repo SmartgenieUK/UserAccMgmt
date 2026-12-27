@@ -1,0 +1,116 @@
+"""Run this service on your own machine with a pretend Google and a pretend mailbox, for tests against the sign-in page.
+
+    python scripts/local_sign_in.py        (needs requirements.txt and requirements-dev.txt)
+
+Real settings still apply if you set them first, such as ACCOUNT_RESOURCE, ACCOUNT_CLIENTS (JSON),
+ACCOUNT_PORTAL_REDIRECT_URI, DEVGENIE_SERVICE_SECRET and PORT. It listens on this machine only, uses a new empty
+database each time, and removes it when stopped. The container image does not include this file.
+
+    GET /pretend-mailbox?email=...    the last code sent to that address
+    Pretend Google signs in whoever was typed. fail...@gmail.com: Google refuses. other...@gmail.com: Google answers
+    with an address it does not run, so the page asks for a code.
+"""
+import json
+import os
+import sys
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+PORT = int(os.environ.get("PORT", "8099"))
+HERE = f"http://localhost:{PORT}"
+
+
+def main() -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    with tempfile.TemporaryDirectory() as folder:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        for name, value in {
+            "SECRET_KEY": "local-only-secret-key-of-32-characters",
+            "JWT_ALGORITHM": "RS256", "JWT_PRIVATE_KEY_PEM": key.decode(), "JWT_KID": "local", "JWT_ISSUER": f"{HERE}/older",
+            "ACCOUNT_ISSUER": HERE, "ACCOUNT_RESOURCE": "http://localhost:8000/mcp",
+            "ACCOUNT_CLIENTS": json.dumps({"devgenie-claude-code": "http://localhost:33418/callback"}),
+            "ACCOUNT_PORTAL_REDIRECT_URI": "http://localhost:8000/portal/return",
+            "DEVGENIE_SERVICE_SECRET": "local-only-service-secret-0123456789",
+        }.items():
+            os.environ.setdefault(name, value)
+        # Never anyone's real database, Redis, Google client or mail server, whatever the shell or a .env file says.
+        os.environ.update(
+            DATABASE_URL=f"sqlite+aiosqlite:///{folder}/local.db", REDIS_URL="", REDIS_REQUIRED="false",
+            GOOGLE_CLIENT_ID="pretend", GOOGLE_CLIENT_SECRET="pretend",
+        )
+        serve()
+
+
+def serve() -> None:
+    import uvicorn
+    from fastapi import FastAPI, Form, Header, Request
+    from fastapi.responses import RedirectResponse
+
+    from app.db.base import Base
+    from app.db.session import AsyncSessionLocal, engine
+    from app.main import app
+    from app.models import Plan
+    from app.models.plan import DEFAULT_PLANS
+    from app.services.email_service import EmailService
+    from app.services.oauth_providers import GoogleProvider
+    from tests.conftest import FakeRedis
+
+    mailbox: dict[str, str] = {}
+
+    async def send(self, to: str, code: str) -> None:
+        mailbox[to.lower()] = code
+
+    EmailService.send_verification_email = send
+    GoogleProvider.authorization_endpoint = f"{HERE}/pretend-google/authorize"
+    GoogleProvider.token_endpoint = f"{HERE}/pretend-google/token"
+    GoogleProvider.userinfo_endpoint = f"{HERE}/pretend-google/userinfo"
+
+    @asynccontextmanager
+    async def start(_):
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with AsyncSessionLocal() as session:
+            session.add_all([Plan(**plan) for plan in DEFAULT_PLANS])
+            await session.commit()
+        app.state.redis = FakeRedis()
+        yield
+        await engine.dispose()
+
+    local = FastAPI(lifespan=start)
+
+    @local.get("/pretend-mailbox")
+    async def read(email: str):
+        return {"code": mailbox.get(email.lower())}
+
+    @local.get("/pretend-google/authorize")
+    async def authorize(request: Request):
+        query = request.query_params
+        who = query.get("login_hint", "someone@gmail.com")
+        answer = {"error": "access_denied"} if who.startswith("fail") else {"code": who}
+        return RedirectResponse(f"{query['redirect_uri']}?{urlencode({**answer, 'state': query['state']})}", 303)
+
+    @local.post("/pretend-google/token")
+    async def token(code: str = Form()):
+        return {"access_token": code, "token_type": "Bearer", "expires_in": 3600}
+
+    @local.get("/pretend-google/userinfo")
+    async def userinfo(authorization: str = Header()):
+        who = authorization.removeprefix("Bearer ")
+        email = who.partition("@")[0] + "@elsewhere.example" if who.startswith("other") else who
+        return {"sub": f"pretend-{who}", "email": email, "email_verified": True, "name": "Local Person"}
+
+    local.mount("/", app)
+    print(f"Sign-in page service on {HERE}, for this machine only. Ctrl+C stops it.")
+    uvicorn.run(local, host="127.0.0.1", port=PORT, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

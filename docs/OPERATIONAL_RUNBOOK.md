@@ -177,6 +177,21 @@ Checks:
 3. Provider client secret expiry/revocation.
 4. Entra app permissions/consent state.
 
+### 6.5 Our Own Sign-In Page
+
+On only while `ACCOUNT_ISSUER` is set. To switch it off, remove that setting; people keep their accounts.
+
+Settings: `ACCOUNT_ISSUER` (the page's https address, not the same as `JWT_ISSUER`), `ACCOUNT_RESOURCE` (the product
+address app tokens are for), `ACCOUNT_CLIENTS` (JSON: app id to its one return address), `ACCOUNT_PORTAL_REDIRECT_URI`,
+`ACCOUNT_CODE_FALLBACK` (offer a code when Google fails; default true), `RATE_LIMIT_EMAILS_PER_MINUTE` and
+`RATE_LIMIT_EMAILS_PER_HOUR` (caps on all codes sent; 0 means none; keep them under the email service's own limits).
+Google's client needs `<ACCOUNT_ISSUER>/signin/google/return` as an allowed return address.
+
+- Redis down: new sign-ins stop. Apps already signed in keep working, as their refresh uses only the database.
+- Everyone gets "too many tries": the caps on all sending are used up. They reopen by themselves.
+- Going back to an earlier version is safe with the database left as it is. That version refuses app refresh tokens,
+  so people using an app sign in again only if it stays.
+
 ## 7. Data Operations
 
 ### 7.1 Verify Account Persistence

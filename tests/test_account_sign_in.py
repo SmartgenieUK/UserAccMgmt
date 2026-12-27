@@ -479,6 +479,30 @@ async def test_what_ends_the_sign_in(browser, session_factory, codes, how):
         assert (await _refresh(browser, token["refresh_token"])).json() == {"error": "invalid_grant"}
 
 
+async def test_two_first_sign_ins_at_once_for_one_address(browser, session_factory, codes, monkeypatch):
+    """The other one made the account a moment earlier: this one joins it instead of failing."""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services.identity_link_service import IdentityLinkService
+
+    real, calls = IdentityLinkService.find_or_create_by_code, []
+
+    async def late(self, email):
+        calls.append(email)
+        if len(calls) == 1:
+            async with session_factory() as other:
+                await real(IdentityLinkService(other), email)
+                await other.commit()
+            raise IntegrityError("insert", {}, Exception("unique"))
+        return await real(self, email)
+
+    monkeypatch.setattr(IdentityLinkService, "find_or_create_by_code", late)
+    assert (await _signed_in(browser, codes))["access_token"]
+    async with session_factory() as s:
+        assert len((await s.execute(select(User))).scalars().all()) == 1
+    assert len(calls) == 2
+
+
 async def test_an_older_version_cannot_use_an_apps_token(browser, session_factory, codes):
     """Before app tokens, /refresh looked a row up by id and checked the hash of what followed the first dot. Going
     back to such a version, or running beside one, must not turn an app's token into an ordinary one."""

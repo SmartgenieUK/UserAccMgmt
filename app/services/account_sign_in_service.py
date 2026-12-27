@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -203,7 +204,7 @@ class AccountSignInService:
             raise SignInError(WRONG_CODE, code="otp_invalid")
         if not await self._take("otp", request_id):
             raise SignInError(WRONG_CODE, code="otp_invalid")
-        user = await IdentityLinkService(self.session).find_or_create_by_code(pending["email"])
+        user = await self._person(lambda links: links.find_or_create_by_code(pending["email"]))
         return await self._finish(request_id, user, "email_code")
 
     async def back_from_google(self, state: str, code: str, browser: str) -> tuple[str, dict, str | None]:
@@ -227,8 +228,10 @@ class AccountSignInService:
             request["google_failed"] = True
             await self._put("request", request_id, request, REQUEST_SECONDS)
             return request_id, request, None
-        user = await IdentityLinkService(self.session).find_or_create_user(
-            ExternalProvider.GOOGLE, info.sub, info.email, info.name, info.email_verified
+        user = await self._person(
+            lambda links: links.find_or_create_user(
+                ExternalProvider.GOOGLE, info.sub, info.email, info.name, info.email_verified
+            )
         )
         return request_id, request, await self._finish(request_id, user, "google")
 
@@ -244,6 +247,14 @@ class AccountSignInService:
                 )
             )
         ).first() is not None
+
+    async def _person(self, find) -> User:
+        links = IdentityLinkService(self.session)
+        try:
+            return await find(links)
+        except IntegrityError:  # the same person's other sign-in made the account a moment ago, so now it is found
+            await self.session.rollback()
+            return await find(links)
 
     # --- returning ---
 

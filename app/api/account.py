@@ -46,8 +46,8 @@ button.quiet{background:#fff;color:#1d4ed8;border:1px solid #1d4ed8}.error{color
 def _page(settings: Settings, body: str, status: int = 200) -> HTMLResponse:
     html = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in</title>'
-        f"<style>{_STYLE}</style></head><body><main><h1>Sign in</h1>{body}</main></body></html>"
+        '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in: SmartGenie account</title>'
+        f"<style>{_STYLE}</style></head><body><main><h1>Sign in</h1><p>SmartGenie account</p>{body}</main></body></html>"
     )
     # Some browsers apply form-action to where a form's answer redirects as well, so the return addresses are listed.
     returns = {settings.ACCOUNT_PORTAL_REDIRECT_URI, *settings.ACCOUNT_CLIENTS.values()} - {None}

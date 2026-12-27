@@ -128,6 +128,13 @@ Check the password against section 6 in your form before sending, so people rare
      the provider did not confirm the email, so UAM emailed a 6-digit code. Ask for it and call
      `POST /api/v1/oauth/verify` with `pending_id` and `otp`. That returns 200 with tokens.
 
+Google's word on an address counts only for Gmail and for domains Google hosts. Someone new with a Google account on
+any other address gets the 202 answer.
+
+Our own sign-in page works the same way with provider `account`: `GET /api/v1/oauth/account/authorize`, then
+`POST /api/v1/oauth/account/callback`. It proves the address itself, so it never answers 202. It answers 422 until an
+operator switches it on.
+
 | Call | Status | `error.code` | Meaning | Show |
 |---|---|---|---|---|
 | callback | 401 | `oauth_state_invalid` | The `state` is unknown or older than 10 minutes, or the page was reloaded | "Sign-in took too long. Start again." |
@@ -164,6 +171,17 @@ row marked *, the refresh token sent is not used up.
 | 401 | `org_membership_missing` * | The person is not a member of that `org_id`, or it is switched off. Without `org_id`: they have no active organisation | Switching: stay in the current organisation; "You don't have access to that workspace." If the current one is refused: renew without `org_id`, and if that is refused too, sign the person in again |
 | 422 | none (`detail` list) * | `org_id` is not a valid id | An app fault: fix the request |
 
+### Apps that hold no secret (Claude Code)
+
+`GET /.well-known/oauth-authorization-server` on the sign-in page's own address describes the service (404 while it is
+off). It is a standard OAuth code sign-in with PKCE S256, and errors at the token endpoint are OAuth's own. The access
+token lasts 60 minutes and is good for one product address only; it carries the person's id and no email, role or plan.
+Each refresh gives a new refresh token. Asking again within 60 seconds gives the same one; later, the old one is
+refused. A sign-in ends after 90 days without use, on a password reset, and when the account is disabled or removed.
+These refresh tokens do not work at `/api/v1/refresh`, and that route's tokens do not work here.
+
+To try it on your own machine with a pretend Google and mailbox: `python scripts/local_sign_in.py`.
+
 ## 8. Limits at a glance
 
 | What | Limit |
@@ -171,6 +189,7 @@ row marked *, the refresh token sent is not used up.
 | Emailed codes | 6 digits, 10 minutes, single use |
 | Emails to one address | 3 an hour |
 | Reset requests from one network | 5 an hour |
+| Addresses given to the sign-in page from one network | 10 an hour |
 | Sign-ins from one network | 10 a minute |
 | Wrong passwords before lock (sign-in, change password and change email count together) | 5 from one network or 50 in all, then locked 15 minutes or until a password reset |
 | Sign-in round trip (`state`) | 10 minutes |
