@@ -5,6 +5,7 @@ import hmac
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import NoReturn
 
 from redis.exceptions import RedisError
@@ -220,6 +221,7 @@ class AuthService:
         await self.session.commit()
 
     async def request_email_change(self, user: User, new_email: str, current_password: str, address: str) -> None:
+        asked = utcnow()  # before the password is checked, so that a new password set meanwhile counts as later
         await self._check_current_password(user, current_password, address)
         normalized = normalize_email(new_email)
         existing = await self.session.execute(select(User).where(User.normalized_email == normalized))
@@ -230,7 +232,7 @@ class AuthService:
         await limit_emails(self.redis, self.settings, normalized)
         otp = self.email_service.generate_otp()
         # Store OTP keyed by new email, with user_id in the value for lookup
-        await self._store_otp(normalized, otp, "email_change", extra={"user_id": str(user.id), "new_email": new_email})
+        await self._store_otp(normalized, otp, "email_change", extra={"user_id": str(user.id), "asked": asked.isoformat()})
         await self.session.commit()
         await self.email_service.send_email_change_email(new_email, otp)
 
@@ -238,11 +240,14 @@ class AuthService:
         normalized = normalize_email(new_email)
         data = await self._verify_otp(normalized, otp, "email_change", return_data=True)
         user_id = data.get("user_id") if data else None
-        if not user_id:
+        if not user_id or not data.get("asked"):  # a code from a version before this one has no time: ask again
             raise ValidationError("Invalid email change token", code="email_change_invalid")
-        user = await self.session.get(User, user_id)
-        if not user:
-            raise ValidationError("User not found", code="user_not_found")
+        user = await self.token_service.lock_user(uuid.UUID(user_id))
+        credential = user and await self.session.scalar(select(Credential).where(Credential.user_id == user.id))
+        changed = credential and credential.password_changed_at
+        # Like every sign-in, it ends when the password is set or changed, or the person is switched off.
+        if not credential or not user.is_active or changed and changed >= datetime.fromisoformat(data["asked"]):
+            raise ValidationError("Invalid email change token", code="email_change_invalid")
         user.email = new_email
         user.normalized_email = normalized
         user.is_verified = True

@@ -32,6 +32,7 @@ from app.services.identity_link_service import IdentityLinkService  # noqa: E402
 from app.services.removal_service import RemovalService  # noqa: E402
 from app.services.token_service import TokenService  # noqa: E402
 from app.services.user_service import UserService  # noqa: E402
+from app.utils.time import utcnow  # noqa: E402
 
 settings = get_settings().model_copy(update={"ACCOUNT_RESOURCE": "https://product.example.com"})
 engine = create_async_engine(settings.DATABASE_URL, pool_size=20, connect_args={"server_settings": {"deadlock_timeout": "100ms"}})
@@ -44,7 +45,8 @@ auth_service.verify_password = lambda password, stored: stored == "h:" + passwor
 class Auth(auth_service.AuthService):
     """The real one, without Redis: codes always match, and no tries are counted."""
 
-    def __init__(self, session):
+    def __init__(self, session, code_data=None):
+        self.code_data = code_data
         super().__init__(session, settings, self, TokenService(session, settings), EmailService(settings), AuditService(session, settings))
 
     async def run_password_policy(self, password):
@@ -57,7 +59,7 @@ class Auth(auth_service.AuthService):
         pass
 
     async def _verify_otp(self, *args, **kwargs):
-        return {}
+        return self.code_data
 
 
 class Person:
@@ -119,6 +121,11 @@ async def reset(p):
 async def change(p):
     async with Session() as s:
         await Auth(s).change_password(await s.get(User, p.id), "old", "changed", "address")
+
+
+async def new_address(p):
+    async with Session() as s:
+        await Auth(s, {"user_id": str(p.id), "asked": utcnow().isoformat()}).confirm_email_change("new-" + p.email, "code")
 
 
 async def switch_off(p):
@@ -184,7 +191,7 @@ async def one_round(first, second, i):
     valid = first is social and second in (reset, change)
     if second in ENDS_ALL and not valid and any([await works(r) for r in results[:2] if isinstance(r, str)]):
         return "A SIGN-IN SURVIVED"
-    if second is reset:
+    if second is reset and not isinstance(results[2], AppError):  # refused if the address moved first
         async with Session() as s:
             if await s.scalar(select(Credential.password_hash).where(Credential.user_id == p.id)) != "h:new":
                 return "THE RESET WAS OVERWRITTEN"
@@ -198,6 +205,7 @@ async def main(rounds: int) -> int:
             sys.exit("This database already has people in it. Use an empty one.")
     pairs = [(a, b) for a in GIVES_TOKEN for b in (*ENDS_ALL, checkout, tester_code, sign_out)]
     pairs += [(a, b) for i, a in enumerate(ENDS_ALL) for b in (*ENDS_ALL[:i], checkout, tester_code)]
+    pairs += [(new_address, b) for b in (*GIVES_TOKEN, *ENDS_ALL, checkout, tester_code, sign_out)]
     pairs += [(checkout, tester_code)]
     wrong = 0
     try:

@@ -234,3 +234,43 @@ async def test_a_password_checked_just_before_a_reset_is_no_use_after_it(fresh_c
     async with session_factory() as s:
         stored = await s.scalar(select(Credential.password_hash))
         assert (stored == "set by the reset") is (what == "password")
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "reset", "change", "switched off", "no password left"])
+async def test_an_address_change_under_way_ends_with_a_new_password(fresh_client, session_factory, person, monkeypatch, meanwhile):
+    """The same rule as for a sign-in under way."""
+    from app.services.email_service import EmailService
+
+    sent = {}
+
+    async def mail(self, to, otp):
+        sent[to] = otp
+
+    monkeypatch.setattr(EmailService, "send_email_change_email", mail)
+    monkeypatch.setattr(EmailService, "send_password_reset_email", mail)
+    api, new = "/api/v1", "new-address@example.com"
+    login = (await fresh_client.post(f"{api}/login", json={"email": EMAIL, "password": PASSWORD})).json()
+    headers = {"Authorization": f"Bearer {login['access_token']}"}
+    r = await fresh_client.post(f"{api}/change-email/request", headers=headers, json={"new_email": new, "current_password": PASSWORD})
+    assert r.status_code == 200, r.text
+    if meanwhile == "reset":
+        await fresh_client.post(f"{api}/password-reset/request", json={"email": EMAIL})
+        r = await fresh_client.post(f"{api}/password-reset/confirm", json={"email": EMAIL, "otp": sent[EMAIL], "new_password": "AnotherPass1!"})
+    elif meanwhile == "change":
+        r = await fresh_client.post(f"{api}/change-password", headers=headers,
+                                    json={"current_password": PASSWORD, "new_password": "AnotherPass1!"})
+    elif meanwhile == "switched off":
+        await _set(session_factory, User, person["user"], False)
+    elif meanwhile == "no password left":
+        async with session_factory() as s:
+            await s.delete((await s.execute(select(Credential))).scalar_one())
+            await s.commit()
+    assert r.status_code == 200, r.text
+    r = await fresh_client.post(f"{api}/change-email/confirm", json={"new_email": new, "otp": sent[new]})
+    async with session_factory() as s:
+        address = await s.scalar(select(User.email).where(User.id == person["user"]))
+    if meanwhile == "nothing":
+        assert r.status_code == 200 and address == new
+    else:
+        assert address == EMAIL
+        assert r.status_code == 422 and r.json()["error"]["code"] == "email_change_invalid"
