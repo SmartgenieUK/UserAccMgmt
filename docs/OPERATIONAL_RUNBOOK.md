@@ -231,17 +231,20 @@ SELECT name, client_id, is_active FROM applications WHERE org_id IN (SELECT org_
    says: "Someone asked to move an account to another address. If that was not you, tell us, and give this word to nobody."
    They must give you back **both** words.
 3. If the old mailbox is already gone, the word from the **new** address is still needed, and a Google sign-in can stand in
-   for the other one, only if all of this is true. Otherwise refuse, and do not
-   switch the account off either: whoever asks has proved nothing.
+   for the other one, only if all of this is true. Otherwise refuse, and do not switch the account off either:
+   whoever asks has proved nothing.
    - The account has exactly one Google link, made well before the trouble began.
-   - That link has an address on record, and it is not the old address, nor at the same work domain: whoever has the mailbox now may have that
-     Google account too.
+   - That link has an address on record, and it is not the old address, nor at the same work domain: whoever has the mailbox
+     now may have that Google account too.
    - They sign in with Google at a moment you agree, and it shows here with `"via": "google"`. Only our own sign-in
-     page records that, so until it is live this way cannot be used. A sign-in by emailed code
-     proves only that someone has the old mailbox.
+     page records that, so until it is live this way cannot be used. A sign-in by emailed code proves only that someone has
+     the old mailbox.
+   - Straight after that sign-in there is still only that one link. A new one means they came in with another Google
+     account, perhaps the old work one, which found the account by the old address. That proves nothing: refuse.
 
 ```sql
 SELECT created_at, action, metadata FROM audit_events WHERE user_id = :'id' ORDER BY created_at DESC LIMIT 5;
+SELECT id, provider, email, created_at FROM external_identities WHERE user_id = :'id';
 ```
 
 4. Tell the old address what will change and how to object. If it still works, wait a day. If they pay, also tell them by a
@@ -250,6 +253,7 @@ SELECT created_at, action, metadata FROM audit_events WHERE user_id = :'id' ORDE
    way back in: stop and investigate.
 
 **B. Change it.** The account is locked from `BEGIN` to `COMMIT`, so have everything ready and take under a minute.
+First tell the person that they cannot sign in for about half an hour.
 
 6. Paste this. **Read the answer:** if it is not `UPDATE 1`, type `ROLLBACK;` and stop.
 
@@ -284,14 +288,13 @@ SELECT email FROM users WHERE id = :'id';
 
 9. **After 25 minutes**, when every code and every portal access from before has run out, look again as in step 1. If the
    address, the links, the members, the invitations or the applications are not as you left them, leave the account off
-   and investigate.
-   Otherwise switch the account on:
+   and investigate. Otherwise switch the account on. The first answer must be `UPDATE 1`, or type `ROLLBACK;` and
+   investigate; `COMMIT;` must answer `COMMIT` with no warning.
 
 ```sql
 BEGIN;
 UPDATE users SET is_active = true, updated_at = now() WHERE id = :'id' AND normalized_email = :'new';
 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = :'id';
-COMMIT;
 ```
 
 10. If they pay, change the address on their Stripe customer. Then tell them, at the new address: sign in there with a

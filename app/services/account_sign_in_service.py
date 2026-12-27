@@ -98,6 +98,11 @@ class AccountSignInService:
         data = await self._get(kind, key)
         return data if data and await self.redis.delete(f"account:{kind}:{key}") else None
 
+    async def _keep(self, request_id: str, request: dict) -> None:
+        """Save a changed request, only if it is still there: another tab may have just finished it, and that is final."""
+        if not await self.redis.set(f"account:request:{request_id}", json.dumps(request), ex=REQUEST_SECONDS, xx=True):
+            raise SignInError(RUN_OUT, code="request_invalid")
+
     # --- starting ---
 
     async def _start(self, request: dict) -> str:
@@ -160,7 +165,7 @@ class AccountSignInService:
             if await count_hit(self.redis, owner, REQUEST_SECONDS) > 1:  # another browser opened it at the same moment
                 raise SignInError(RUN_OUT, code="request_invalid")
             request["browser"] = _hash(browser)
-            await self._put("request", request_id, request, REQUEST_SECONDS)
+            await self._keep(request_id, request)
         if not hmac.compare_digest(request["browser"], _hash(browser)):
             raise SignInError(RUN_OUT, code="request_invalid")
         return request
@@ -173,7 +178,7 @@ class AccountSignInService:
             raise SignInError("Please type a full email address.", code="email_invalid")
         request.update(email=email, google_failed=False, google=None)
         if normalize_email(email).rpartition("@")[2] in GOOGLE_MAIL_DOMAINS and self.google.client_id:
-            await self._put("request", request_id, request, REQUEST_SECONDS)
+            await self._keep(request_id, request)
             state = secrets.token_urlsafe(32)
             verifier, challenge = generate_pkce_pair()
             await self._put("google", state, {"request": request_id, "verifier": verifier}, REQUEST_SECONDS)
@@ -193,7 +198,7 @@ class AccountSignInService:
         await limit_emails(self.redis, self.settings, email)
         mailer = EmailService(self.settings)
         otp = mailer.generate_otp()
-        await self._put("request", request_id, request, REQUEST_SECONDS)
+        await self._keep(request_id, request)
         await self._put("otp", request_id, {"otp": otp, "email": request["email"]}, REQUEST_SECONDS)
         await self.redis.delete(f"account:otp:{request_id}:tries")  # a new code gets its own tries
         try:
@@ -246,11 +251,11 @@ class AccountSignInService:
         # A known Google person signs in whatever their address is now. Anyone else needs an address Google vouches for.
         if not who or not (who["email"] and who["email_verified"] or await self._known_to_google(who["sub"])):
             request.update(google_failed=True, google=None)
-            await self._put("request", request_id, request, REQUEST_SECONDS)
+            await self._keep(request_id, request)
             return request_id, request, None
         if normalize_email(info.email or "") != normalize_email(request["email"]):
             request.update(google_failed=False, google={**who, "shown": _hash(who["sub"])})
-            await self._put("request", request_id, request, REQUEST_SECONDS)
+            await self._keep(request_id, request)
             return request_id, request, None
         return request_id, request, await self._finish_from_google(request_id, who)
 

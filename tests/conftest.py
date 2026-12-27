@@ -50,6 +50,13 @@ class FakeRedis:
     async def setex(self, key, ttl, value):
         self.store[key] = value
 
+    async def set(self, key, value, ex, xx):
+        assert ex > 0 and xx
+        if key not in self.store:
+            return None
+        self.store[key] = value
+        return True
+
     async def get(self, key):
         return self.store.get(key)
 

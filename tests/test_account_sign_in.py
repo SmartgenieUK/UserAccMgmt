@@ -1002,6 +1002,33 @@ async def test_the_page_shows_what_google_said_last(browser, google, codes):
     assert (await browser.post("/signin/send", data={"request": _request_id(url)})).status_code == 400 and codes == []
 
 
+@pytest.mark.parametrize("step", ["address, Google", "address, code", "Google came back as someone else", "Google failed"])
+async def test_a_finished_sign_in_stays_finished(browser, session_factory, fake_redis, google, codes, monkeypatch, step):
+    """Another tab finishes it while this one is being answered: this one must not bring it back to life."""
+    from app.services.account_sign_in_service import AccountSignInService
+
+    google.update({"sub": "g-other", "email": "other@gmail.com", "email_verified": True, "fail": step == "Google failed"})
+    url = await _open_from_app(browser)
+    sent = await _type_address(browser, url, "ada@gmail.com")
+    state = parse_qs(urlparse(sent.headers["location"]).query)["state"][0]
+    real = AccountSignInService.open
+
+    async def finished_meanwhile(self, request_id, browser_key):
+        request = await real(self, request_id, browser_key)
+        del fake_redis.store[f"account:request:{request_id}"]
+        return request
+
+    monkeypatch.setattr(AccountSignInService, "open", finished_meanwhile)
+    if step.startswith("address"):
+        email = "ada@gmail.com" if step.endswith("Google") else "ada@example.org"
+        r = await browser.post("/signin", data={"request": _request_id(url), "email": email})
+    else:
+        r = await browser.get("/signin/google/return", params={"code": "c", "state": state})
+    assert r.status_code == 400 and "run out or was already used" in r.text
+    assert not [k for k in fake_redis.store if k.startswith(("account:request:", "account:otp:"))] and codes == []
+    assert await _count(session_factory, User) == 0
+
+
 async def test_continue_checks_again_that_google_is_enough(browser, session_factory, google):
     """Someone known only by their Google id, whose link was removed while the page waited."""
     await _person(session_factory, "old@example.org", google="g-1")
