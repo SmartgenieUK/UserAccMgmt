@@ -853,6 +853,27 @@ async def test_a_known_google_person_whose_address_changed(browser, session_fact
     assert _claims(settings, token)["sub"] == user_id
 
 
+async def test_after_a_google_address_changes(browser, session_factory, settings, google, codes):
+    """Google finds a person by their Google id, a code finds them by the address we hold."""
+    async def by_code(email):
+        return _claims(settings, (await _signed_in(browser, codes, email))["access_token"])["sub"]
+
+    async def by_google():
+        back = _returned(await _by_google(browser, await _open_from_app(browser), "typed@gmail.com"))
+        return _claims(settings, (await _exchange(browser, back["code"])).json()["access_token"])["sub"]
+
+    first, _ = await _person(session_factory, "old@example.org", google="g-ada", pro=True)
+    google.update({"sub": "g-ada", "email": "new@example.org", "email_verified": True, "hd": "example.org"})
+    second = await by_code("new@example.org")
+    assert second != first and (await _paid_for(browser, second)).json()["tier"] != "pro"
+    # Google still leads to the first account and its plan, although the new address now belongs to the second.
+    assert await by_google() == first and (await _paid_for(browser, first)).json()["tier"] == "pro"
+    # The address we hold stays a key to the first account, as it is for a password reset: whoever has that mailbox
+    # gets in, until the address we hold is changed.
+    assert await by_code("old@example.org") == first
+    assert await _count(session_factory, User) == 2
+
+
 async def test_a_known_google_person_without_an_address(browser, session_factory, settings, google):
     user_id, _ = await _person(session_factory, "ada@gmail.com", google="g-ada")
     google.update({"sub": "g-ada"})
